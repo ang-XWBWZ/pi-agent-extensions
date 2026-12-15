@@ -7,9 +7,8 @@ existing system/history prefix unchanged. Guides and operation schemas belong in
 load tool results. Capability operations execute through a fixed gateway, with
 normal phase, authorization, protected-path, schema and child-tool checks.
 
-Provider, model, credential and user configuration were preserved during
-implementation and verification. Existing development `.workbuddy/` content
-was preserved and was not included in the distribution.
+No provider, model, credential or user configuration was changed. No Git commit,
+push or deployment was performed. Existing `.workbuddy/` content was preserved.
 
 ## Implementation
 
@@ -107,34 +106,3 @@ arguments. Baseline read/edit/write/shell/plan/requirements tools stay native.
 The gateway executes sequentially; `spawn_agent` retains its own bounded parallel
 scheduler. Existing conversations with the old tool list require extension reload
 or a new session; this intentionally establishes a new fixed prefix once.
-
-## GitHub distribution synchronization
-
-The sibling `pi-agent-extensions-github` distribution uses a flat source layout.
-The fixed transport and its prerequisite session/runtime changes were mapped to
-that layout. Test scripts use local declared executables with no developer-home
-paths. Private/local memory, credentials, Pwiki, pi-main, and project-local
-`.pi` skill mirrors were not copied. The source-only skill-deployment test was
-not included, because those skill mirrors are absent from the distribution.
-The live numbers above were measured in the development checkout; distribution
-verification results are recorded separately.
-
-### Independent distribution verification
-
-- `npm ci --offline --ignore-scripts --no-audit --no-fund`: succeeded,
-  414 packages installed from cache. The root lockfile preserves exact versions
-  and includes the 87 MCP archive URLs/integrity records missing from the original
-  development-root lockfile, recovered from the matching workspace lockfile.
-- `npm test`: strict typecheck and **213 tests passed** (61 parallel-agent,
-  147 work-mode/lib/root tests, 5 existing stream-compat tests). The development
-  skill-deployment test is omitted because its private/local mirrors are absent.
-- All 145 development TypeScript files were accounted for: 140 match after normalizing trailing blank lines, 4 tests have flat-layout
-  path/scanning adaptations, and the single
-  source-only skill-deployment test is not distributed. Production implementations
-  are identical to the development version.
-- The distribution ran its own live acceptance script using its own installed
-  dependencies: `status: verified`, exit code 0. Cache-read counters were 5,376
-  (initial), 5,376 (warm), 5,632 (after load), and 5,760 (repeat load plus Plan).
-  Its request-prefix hash exactly matched the development-run hash above.
-- `git diff --check` passed. Publication status is recorded separately by Git
-  history and remote readback.

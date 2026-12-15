@@ -117,9 +117,16 @@ export function registerUpdateAgentTask(pi: ExtensionAPI): void {
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
       if (signal?.aborted) throw new Error("任务面板更新已取消");
 
-      const identity = ctx?.sessionManager
-        ? subAgentIdentity.get(ctx.sessionManager)
-        : undefined;
+      const identity =
+        (ctx?.sessionManager ? subAgentIdentity.get(ctx.sessionManager) : undefined) ??
+        (process.env.PI_SUBAGENT === "1" &&
+        process.env.PI_SUBAGENT_JOB_ID &&
+        process.env.PI_SUBAGENT_TASK_ID
+          ? {
+              jobId: process.env.PI_SUBAGENT_JOB_ID,
+              taskId: process.env.PI_SUBAGENT_TASK_ID,
+            }
+          : undefined);
       const jobId = identity?.jobId ?? params.jobId;
       const taskId = identity?.taskId ?? params.taskId;
 

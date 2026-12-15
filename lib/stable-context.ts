@@ -1,110 +1,142 @@
-/** Replay extension context at its original history boundary instead of moving it. */
-import { createHash, randomUUID } from "node:crypto";
+/** Append extension context as native, durable conversation messages. */
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type {
+  CustomMessageEntryDraft,
+  ExtensionAPI,
+  ExtensionContext,
+} from "@earendil-works/pi-coding-agent";
 
 export const STABLE_CONTEXT_ENTRY = "pi-stable-context";
 
-interface ContextRecord {
-  version: 1;
-  id: string;
-  channel: string;
-  sourceLength: number;
-  prefixHash: string;
+interface ContextUpdate {
+  content?: string;
+  inactiveContent?: string;
+  repeat?: boolean;
+  onAppend?: () => void;
+}
+
+type ContextBuilder = (
+  ctx: ExtensionContext,
+  messages: readonly AgentMessage[],
+  prompt?: string,
+  afterCompaction?: boolean,
+) => ContextUpdate | undefined;
+
+type ContextMessageDraft = Omit<CustomMessageEntryDraft, "content" | "details"> & {
   content: string;
+  details: { version: 2; channel: string };
+};
+
+interface AppenderState {
+  sessionId: string;
+  startEvent?: object;
+  compactEvent?: object;
+  inAgentLoop: boolean;
+  builders: Map<string, ContextBuilder>;
 }
 
-interface ProjectionState {
-  sessionId?: string;
-  records: ContextRecord[];
-}
-
-// Pi's jiti loader creates separate module copies for different extensions.
+// Separately loaded extensions share only their live appenders, never a history
+// journal. Compaction snapshots use one queued message even in one-at-a-time mode.
 const globals = globalThis as Record<string, unknown>;
-const states = (globals.__pi_stable_context_states ??= new WeakMap<object, ProjectionState>()) as WeakMap<object, ProjectionState>;
+const states = (globals.__pi_context_appenders ??= new WeakMap<object, AppenderState>()) as WeakMap<object, AppenderState>;
 
-function isRecord(value: unknown): value is ContextRecord {
-  if (!value || typeof value !== "object") return false;
-  const record = value as ContextRecord;
-  return record.version === 1 && typeof record.id === "string" &&
-    typeof record.channel === "string" && typeof record.content === "string" &&
-    Number.isInteger(record.sourceLength) && record.sourceLength >= 0 &&
-    typeof record.prefixHash === "string";
+function stateFor(ctx: ExtensionContext): AppenderState {
+  const manager = ctx.sessionManager;
+  const sessionId = manager.getSessionId();
+  let state = states.get(manager);
+  if (!state || state.sessionId !== sessionId) {
+    state = { sessionId, inAgentLoop: false, builders: new Map() };
+    states.set(manager, state);
+  }
+  return state;
 }
 
-export function isStableContextMessage(message: AgentMessage): boolean {
-  return message.role === "custom" && message.customType === STABLE_CONTEXT_ENTRY;
+function channelContent(message: AgentMessage, channel: string): string | undefined {
+  if (message.role !== "custom" || message.customType !== STABLE_CONTEXT_ENTRY) return;
+  const details = message.details as { channel?: string; channels?: string[] } | undefined;
+  if (details?.channel === channel && typeof message.content === "string") return message.content;
+  const index = details?.channels?.indexOf(channel) ?? -1;
+  const part = index >= 0 && Array.isArray(message.content) ? message.content[index] : undefined;
+  return part?.type === "text" ? part.text : undefined;
+}
+
+function nextMessage(
+  messages: readonly AgentMessage[],
+  channel: string,
+  update: ContextUpdate | undefined,
+): ContextMessageDraft | undefined {
+  if (!update) return;
+  let previous: string | undefined;
+  for (let index = messages.length - 1; index >= 0; index--) {
+    previous = channelContent(messages[index], channel);
+    if (previous !== undefined) break;
+  }
+  const content = update.content ?? (previous !== undefined ? update.inactiveContent : undefined);
+  if (content === undefined || (!update.repeat && previous === content)) return;
+  update.onAppend?.();
+  return {
+    type: "custom_message", customType: STABLE_CONTEXT_ENTRY, display: false,
+    content, details: { version: 2, channel },
+  };
 }
 
 /**
- * A custom journal entry does not enter Pi's ordinary transcript. Reconstruct its
- * user-visible LLM message only when the exact source prefix still exists. This
- * preserves request prefixes across tool loops, reloads and forks, while dropping
- * records from an abandoned branch or a compacted history.
+ * Pi persists before_agent_start messages and commits turn_end drafts after all
+ * tool results. The SDK owns their order, reload, branching and compaction.
+ * We only decide whether to append one new message; no context transform, hash
+ * journal or reconstruction of previously sent text participates in a request.
  */
-export function projectStableContext(
-  pi: ExtensionAPI,
-  ctx: ExtensionContext,
-  messages: AgentMessage[],
-  channel: string,
-  content?: string,
-  options: { inactiveContent?: string; repeat?: boolean; onAppend?: () => void } = {},
-): AgentMessage[] {
-  const manager = ctx?.sessionManager;
-  const owner = manager ?? pi;
-  const sessionId = manager?.getSessionId?.();
-  let state = states.get(owner);
-  if (!state || state.sessionId !== sessionId) {
-    state = { sessionId, records: [] };
-    states.set(owner, state);
-  }
-
-  // The real SDK exposes both methods. Reading the current branch is essential:
-  // a record written after a fork point must not leak into the other branch.
-  if (typeof manager?.getBranch === "function" && typeof manager.getLeafId === "function") {
-    state.records = manager.getBranch().flatMap((entry) =>
-      entry.type === "custom" && entry.customType === STABLE_CONTEXT_ENTRY && isRecord(entry.data)
-        ? [entry.data] : []);
-  }
-
-  const source = messages.filter((message) => !isStableContextMessage(message));
-  const digest = createHash("sha256");
-  const hashes = [digest.copy().digest("hex")];
-  for (const message of source) {
-    digest.update(JSON.stringify(message)).update("\n");
-    hashes.push(digest.copy().digest("hex"));
-  }
-  state.records = state.records.filter((record) => hashes[record.sourceLength] === record.prefixHash);
-
-  const previous = [...state.records].reverse().find((record) => record.channel === channel);
-  const next = content ?? (previous ? options.inactiveContent : undefined);
-  const newBoundary = previous?.sourceLength !== source.length || previous?.prefixHash !== hashes[source.length];
-  if (next !== undefined && (previous?.content !== next || (options.repeat && newBoundary))) {
-    const record: ContextRecord = {
-      version: 1, id: randomUUID(), channel, sourceLength: source.length,
-      prefixHash: hashes[source.length], content: next,
-    };
-    // Persist through the supported extension API, never direct session-file writes.
-    pi.appendEntry(STABLE_CONTEXT_ENTRY, record);
-    state.records.push(record);
-    options.onAppend?.();
-  }
-
-  const boundaries = new Map<number, ContextRecord[]>();
-  for (const record of state.records) {
-    const group = boundaries.get(record.sourceLength) ?? [];
-    group.push(record);
-    boundaries.set(record.sourceLength, group);
-  }
-  const projected: AgentMessage[] = [];
-  for (let index = 0; index <= source.length; index++) {
-    for (const record of boundaries.get(index) ?? []) {
-      projected.push({
-        role: "custom", customType: STABLE_CONTEXT_ENTRY, display: false,
-        content: record.content, details: { id: record.id, channel: record.channel }, timestamp: 0,
-      });
+export function registerContextAppender(pi: ExtensionAPI, channel: string, build: ContextBuilder): void {
+  const bind = (ctx: ExtensionContext) => {
+    const state = stateFor(ctx);
+    state.builders.set(channel, build);
+    return state;
+  };
+  pi.on("session_start", (event, ctx) => {
+    const state = stateFor(ctx);
+    if (state.startEvent !== event) {
+      state.builders.clear();
+      state.startEvent = event;
     }
-    if (index < source.length) projected.push(source[index]);
-  }
-  return JSON.stringify(projected) === JSON.stringify(messages) ? messages : projected;
+    bind(ctx);
+  });
+  pi.on("agent_start", (_event, ctx) => { bind(ctx).inAgentLoop = true; });
+  pi.on("agent_end", (_event, ctx) => { bind(ctx).inAgentLoop = false; });
+
+  pi.on("before_agent_start", (event, ctx) => {
+    bind(ctx);
+    const messages = ctx.sessionManager.buildSessionProjection().messages;
+    const prompt = "prompt" in event ? event.prompt : undefined;
+    const draft = nextMessage(messages, channel, build(ctx, messages, prompt));
+    if (!draft) return;
+    const { type: _type, ...message } = draft;
+    return { message };
+  });
+
+  pi.on("turn_end", (event, ctx) => {
+    bind(ctx);
+    const messages = event.context.contextMessages;
+    const draft = nextMessage(messages, channel, build(ctx, messages));
+    if (draft) return { entries: [...event.entries, draft] };
+    // Never force a provider request just to deliver a runtime reminder.
+  });
+
+  pi.on("session_compact", (event, ctx) => {
+    const state = bind(ctx);
+    if (state.compactEvent === event) return;
+    state.compactEvent = event;
+    const messages = ctx.sessionManager.buildSessionProjection().messages;
+    const drafts = [...state.builders].flatMap(([name, builder]) => {
+      const draft = nextMessage(messages, name, builder(ctx, messages, undefined, true));
+      return draft ? [draft] : [];
+    });
+    if (drafts.length === 0) return;
+    pi.sendMessage({
+      customType: STABLE_CONTEXT_ENTRY, display: false,
+      content: drafts.map((draft) => ({ type: "text", text: draft.content })),
+      details: { version: 2, channels: drafts.map((draft) => draft.details.channel) },
+    }, state.inAgentLoop || event.willRetry ? { deliverAs: "steer" } : { triggerTurn: false });
+    // A running loop picks up the single snapshot before its next request. An
+    // idle/post-run compaction persists it quietly without starting another turn.
+  });
 }

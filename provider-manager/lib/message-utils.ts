@@ -217,7 +217,7 @@ export function finalizeToolCallBlock(block: any): boolean {
 
 // ---- 消息规范化 ----
 
-function normalizeMessagesForUpstream(messages: any[]): any[] {
+export function normalizeMessagesForUpstream(messages: any[]): any[] {
   const result: any[] = [];
   let pendingToolCalls: any[] = [];
   let existingToolResultIds = new Set<string>();

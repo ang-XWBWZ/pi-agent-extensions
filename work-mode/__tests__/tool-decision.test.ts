@@ -867,3 +867,47 @@ test("sanitizeToolInput always redacts chrome_act type payloads unconditionally"
   assert.equal(sanitized.textLength, 25);
   assert.doesNotMatch(JSON.stringify(sanitized), /super-secret-password/);
 });
+
+test("official new Pi tools (codemode, tool_search, MCP resource tools) are governed properly", () => {
+  for (const readTool of [
+    "tool_search",
+    "list_mcp_resources",
+    "list_mcp_resource_templates",
+    "read_mcp_resource",
+  ]) {
+    assert.equal(classifyCustomToolEffect(readTool), "read");
+    assert.equal(decision(profile("plan", "deny_untrusted"), readTool).action, "allow");
+    assert.equal(decision(profile("work", "ask_risky"), readTool).action, "allow");
+    assert.equal(decision(profile("chat", "deny_untrusted"), readTool).action, "deny");
+  }
+
+  assert.equal(
+    classifyCustomToolEffect("codemode", { code: "return await tools.read({ path: 'a.ts' });" }),
+    "progress",
+  );
+  assert.equal(
+    classifyCustomToolEffect("codemode", { code: "return await models.generateImages({ prompt: 'x' });" }),
+    "persistent",
+  );
+  assert.equal(
+    decision(profile("plan", "deny_untrusted"), "codemode", { code: "return 1;" }).action,
+    "deny",
+  );
+  assert.equal(
+    decision(profile("work", "ask_risky"), "codemode", { code: "return await tools.read({ path: 'a.ts' });" }).action,
+    "allow",
+  );
+  const imageGenDecision = decision(profile("work", "ask_risky"), "codemode", {
+    code: "return await models.generateImages({ prompt: 'logo' });",
+  });
+  assert.equal(imageGenDecision.action, "ask");
+  assert.match(imageGenDecision.target ?? "", /code=\(/);
+});
+
+test("guessPathPattern uses native path separators on POSIX and Windows paths", async () => {
+  const { guessPathPattern } = await import("../path-guard.js");
+  assert.equal(guessPathPattern("/home/li/project/file.ts"), "/home/li/project/*");
+  assert.equal(guessPathPattern("C:\\repo\\src\\file.ts"), "C:\\repo\\src\\*");
+});
+
+

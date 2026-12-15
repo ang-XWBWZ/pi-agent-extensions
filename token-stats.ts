@@ -57,6 +57,56 @@ export interface FooterDataProviderLike {
   getAvailableProviderCount?(): number;
 }
 
+interface UsageTotalsCache {
+  length: number;
+  lastEntry: unknown;
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+  cost: number;
+  latestCacheHitRate?: number;
+}
+
+const sessionUsageCache = new WeakMap<object, UsageTotalsCache>();
+
+function accumulateUsageEntry(acc: UsageTotalsCache, entry: any): void {
+  if (entry.type === "usage") {
+    acc.input += entry.usage?.input || 0;
+    acc.output += entry.usage?.output || 0;
+    acc.cacheRead += entry.usage?.cacheRead || 0;
+    acc.cacheWrite += entry.usage?.cacheWrite || 0;
+    acc.cost += entry.usage?.cost?.total || 0;
+  } else if (entry.type === "message" && entry.message?.role === "assistant") {
+    const u = entry.message.usage;
+    if (u) {
+      acc.input += u.input || 0;
+      acc.output += u.output || 0;
+      acc.cacheRead += u.cacheRead || 0;
+      acc.cacheWrite += u.cacheWrite || 0;
+      acc.cost += u.cost?.total || 0;
+      const promptTokens = (u.input || 0) + (u.cacheRead || 0) + (u.cacheWrite || 0);
+      if (promptTokens > 0 && (u.cacheRead || 0) > 0) {
+        acc.latestCacheHitRate = ((u.cacheRead || 0) / promptTokens) * 100;
+      }
+    }
+  } else if (entry.type === "message" && entry.message?.role === "toolResult" && entry.message.usage) {
+    const u = entry.message.usage;
+    acc.input += u.input || 0;
+    acc.output += u.output || 0;
+    acc.cacheRead += u.cacheRead || 0;
+    acc.cacheWrite += u.cacheWrite || 0;
+    acc.cost += u.cost?.total || 0;
+  } else if ((entry.type === "branch_summary" || entry.type === "compaction") && entry.usage) {
+    const u = entry.usage;
+    acc.input += u.input || 0;
+    acc.output += u.output || 0;
+    acc.cacheRead += u.cacheRead || 0;
+    acc.cacheWrite += u.cacheWrite || 0;
+    acc.cost += u.cost?.total || 0;
+  }
+}
+
 /**
  * 构造严格的两行底栏内容
  */
@@ -69,51 +119,37 @@ export function buildTwoLineFooter(
   autoCompact = true,
   thinkingLevel?: string,
 ): string[] {
-  // 1. 计算会话中所有条目的 Token 累计统计
-  let input = 0;
-  let output = 0;
-  let cacheRead = 0;
-  let cacheWrite = 0;
-  let cost = 0;
-  let latestCacheHitRate: number | undefined;
-
+  // 1. 增量计算会话中所有条目的 Token 累计统计（O(1) 均摊，避免长会话每帧全量扫描）
   const entries = ctx.sessionManager?.getEntries?.() || [];
-  for (const entry of entries) {
-    if (entry.type === "usage") {
-      input += entry.usage?.input || 0;
-      output += entry.usage?.output || 0;
-      cacheRead += entry.usage?.cacheRead || 0;
-      cacheWrite += entry.usage?.cacheWrite || 0;
-      cost += entry.usage?.cost?.total || 0;
-    } else if (entry.type === "message" && entry.message?.role === "assistant") {
-      const u = entry.message.usage;
-      if (u) {
-        input += u.input || 0;
-        output += u.output || 0;
-        cacheRead += u.cacheRead || 0;
-        cacheWrite += u.cacheWrite || 0;
-        cost += u.cost?.total || 0;
-        const promptTokens = (u.input || 0) + (u.cacheRead || 0) + (u.cacheWrite || 0);
-        if (promptTokens > 0 && (u.cacheRead || 0) > 0) {
-          latestCacheHitRate = ((u.cacheRead || 0) / promptTokens) * 100;
-        }
-      }
-    } else if (entry.type === "message" && entry.message?.role === "toolResult" && entry.message.usage) {
-      const u = entry.message.usage;
-      input += u.input || 0;
-      output += u.output || 0;
-      cacheRead += u.cacheRead || 0;
-      cacheWrite += u.cacheWrite || 0;
-      cost += u.cost?.total || 0;
-    } else if ((entry.type === "branch_summary" || entry.type === "compaction") && entry.usage) {
-      const u = entry.usage;
-      input += u.input || 0;
-      output += u.output || 0;
-      cacheRead += u.cacheRead || 0;
-      cacheWrite += u.cacheWrite || 0;
-      cost += u.cost?.total || 0;
-    }
+  let acc: UsageTotalsCache | undefined = ctx.sessionManager
+    ? sessionUsageCache.get(ctx.sessionManager)
+    : undefined;
+
+  if (
+    !acc ||
+    entries.length < acc.length ||
+    (acc.length > 0 && entries[acc.length - 1] !== acc.lastEntry)
+  ) {
+    acc = {
+      length: 0,
+      lastEntry: undefined,
+      input: 0,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      cost: 0,
+      latestCacheHitRate: undefined,
+    };
+    if (ctx.sessionManager) sessionUsageCache.set(ctx.sessionManager, acc);
   }
+
+  for (let i = acc.length; i < entries.length; i++) {
+    accumulateUsageEntry(acc, entries[i]);
+  }
+  acc.length = entries.length;
+  acc.lastEntry = entries.length > 0 ? entries[entries.length - 1] : undefined;
+
+  const { input, output, cacheRead, cacheWrite, cost, latestCacheHitRate } = acc;
 
   // 2. 获取上下文占用
   const contextUsage = ctx.getContextUsage?.();
@@ -236,6 +272,8 @@ export function buildTwoLineFooter(
 export default function (pi: ExtensionAPI) {
   const tracker = getSpeedTracker();
   let activeTui: { requestRender: () => void } | null = null;
+  let lastLiveRenderAt = 0;
+  const LIVE_RENDER_INTERVAL_MS = 200;
 
   function setupCustomFooter(ctx: ExtensionContext) {
     if (!ctx?.ui?.setFooter) return;
@@ -279,6 +317,7 @@ export default function (pi: ExtensionAPI) {
     const role = (event as any).message?.role;
     if (role === "assistant") {
       tracker.startMessage("assistant");
+      lastLiveRenderAt = Date.now();
       activeTui?.requestRender();
     }
   });
@@ -296,7 +335,11 @@ export default function (pi: ExtensionAPI) {
 
     const live = tracker.updateLiveProgress(deltaLen);
     if (live) {
-      activeTui?.requestRender();
+      const now = Date.now();
+      if (now - lastLiveRenderAt >= LIVE_RENDER_INTERVAL_MS) {
+        lastLiveRenderAt = now;
+        activeTui?.requestRender();
+      }
     }
   });
 
@@ -304,6 +347,7 @@ export default function (pi: ExtensionAPI) {
     const msg = (event as any).message;
     if (msg?.role === "assistant") {
       tracker.finishMessage(msg.usage);
+      lastLiveRenderAt = 0;
       activeTui?.requestRender();
     }
   });

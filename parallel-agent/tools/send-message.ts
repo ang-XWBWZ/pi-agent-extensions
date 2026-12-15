@@ -7,8 +7,10 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import {
+  appendSubagentIpcMessage,
   deliverAgentMessage,
   getAgentTaskPanel,
+  type AgentMessageDelivery,
   type AgentMessageDeliveryStatus,
 } from "../../lib/agent-bus.js";
 import { getSessionRuntime } from "../../lib/session-runtime.js";
@@ -42,11 +44,17 @@ export function registerSendMessage(pi: ExtensionAPI): void {
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
       if (signal?.aborted) throw new Error("操作已取消");
       let fromId = "main";
-      let identity: { jobId: string; taskId: string } | undefined;
-      if (ctx?.sessionManager) {
-        identity = subAgentIdentity.get(ctx.sessionManager);
-        if (identity) fromId = identity.taskId;
-      }
+      const identity =
+        (ctx?.sessionManager ? subAgentIdentity.get(ctx.sessionManager) : undefined) ??
+        (process.env.PI_SUBAGENT === "1" &&
+        process.env.PI_SUBAGENT_JOB_ID &&
+        process.env.PI_SUBAGENT_TASK_ID
+          ? {
+              jobId: process.env.PI_SUBAGENT_JOB_ID,
+              taskId: process.env.PI_SUBAGENT_TASK_ID,
+            }
+          : undefined);
+      if (identity) fromId = identity.taskId;
 
       // 若为子 Agent 向 main 汇报，且面板已是 completed 终态，拦截冗余消息以避免主上下文双重汇报
       if (identity && params.to === "main") {
@@ -73,13 +81,31 @@ export function registerSendMessage(pi: ExtensionAPI): void {
       const runtime = getSessionRuntime(ctx?.sessionManager);
       const ownerSessionId =
         runtime?.parentSessionId ?? runtime?.sessionId;
-      const delivery = deliverAgentMessage(
-        fromId,
-        params.to,
-        params.type ?? "info",
-        params.payload,
-        { jobId: identity?.jobId, ownerSessionId },
-      );
+      const msgType = (typeof params.type === "string" ? params.type : "info") as "info" | "request" | "response" | "error";
+      const delivery: AgentMessageDelivery =
+        process.env.PI_SUBAGENT === "1" && identity?.jobId
+          ? (() => {
+              const ipc = appendSubagentIpcMessage(identity.jobId, {
+                from: fromId,
+                to: params.to,
+                type: msgType,
+                payload: params.payload,
+                ownerSessionId,
+              });
+              return {
+                msgId: ipc.msgId,
+                status: "queued",
+                target: params.to,
+                resolvedTo: params.to,
+              };
+            })()
+          : deliverAgentMessage(
+              fromId,
+              params.to,
+              msgType,
+              params.payload,
+              { jobId: identity?.jobId, ownerSessionId },
+            );
       const statusText: Record<AgentMessageDeliveryStatus, string> = {
         queued: `消息已投递 → ${params.to}（已交给接收器，queued 不等于已消费）`,
         not_found: `投递失败：目标不存在或没有活动接收器 → ${params.to}`,

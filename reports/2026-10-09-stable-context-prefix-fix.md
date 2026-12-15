@@ -1,5 +1,9 @@
 # Stable extension context prefixes — 2026-10-09
 
+This report records the v7.1.2 reconstruction-based implementation. It is
+superseded by [native append-only context](2026-10-09-append-only-context.md),
+which removes the hash journal and request-time replay.
+
 ## Defect and result
 
 The `work-mode` context hook generated a runtime directive at the end of each
@@ -22,7 +26,7 @@ Agent-message batches remain in later requests after their delivery queue emptie
 
 ## Scope and integration
 
-- `lib/stable-context.ts` owns the branch-local injection journal and
+- `extensions/lib/stable-context.ts` owns the branch-local injection journal and
   projection. SHA-256 source-prefix fingerprints prevent replay after a history
   edit or compaction. Reading the current native SDK branch prevents abandoned
   branch records from leaking into the current branch. New session IDs reset the
@@ -78,15 +82,3 @@ isolated temporary test artifacts. Two static-check errors in the new helper wer
 repaired before the passing check. The read-only global-settings test failures
 were resolved by changing the test environment. No commit, push, deployment or
 user configuration update was performed.
-
-## GitHub distribution verification — 7.1.2
-
-The flat GitHub distribution passed its independent strict typecheck and all
-221 tests: 61 parallel-agent, 155 work-mode/library/extension, and 5 stream-compat
-tests. Its 96 production TypeScript files match the development checkout byte
-for byte. Layout-specific test imports and scans were adapted without changing
-production implementations. Development source commit: `fbe0d4551828ebaabc4a5554632cef863efa2e41`.
-
-Both package and root lockfile identify version 7.1.2. Local work notes and user
-configuration are excluded from the public synchronization. No paid model
-requests were added during release validation.

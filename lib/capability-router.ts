@@ -387,6 +387,21 @@ export function computeActiveTools(
   return Array.from(activeTools);
 }
 
+const PRESERVED_OFFICIAL_TOOLS = new Set([
+  "grep",
+  "find",
+  "ls",
+  "codemode",
+  "tool_search",
+  "list_mcp_resources",
+  "list_mcp_resource_templates",
+  "read_mcp_resource",
+]);
+
+function isPreservedOfficialTool(name: string): boolean {
+  return PRESERVED_OFFICIAL_TOOLS.has(name) || name.startsWith("mcp__");
+}
+
 /** Initialize a phase-independent native loadout once. Permissions are checked
  * at execution; capability loads never change this list or its order.
  */
@@ -402,8 +417,26 @@ export function syncActiveToolsForPhase(
     : currentSessionRuntime();
   // Fixed for the entire session, irrespective of phase and loaded capabilities.
   // Execution-time checks enforce phase and the logical child tool ceiling.
-  const fixed = BASELINE_CORE_TOOLS.filter((tool) =>
-    !runtime?.allowedTools || runtime.allowedTools.has(tool));
+  let currentlyActive: string[] = [];
+  if (typeof pi.getActiveTools === "function") {
+    try {
+      currentlyActive = pi.getActiveTools();
+    } catch {
+      currentlyActive = [];
+    }
+  }
+  const preserved = currentlyActive.filter(
+    (tool) =>
+      isPreservedOfficialTool(tool) &&
+      !BASELINE_CORE_TOOLS.includes(tool) &&
+      (!runtime?.allowedTools || runtime.allowedTools.has(tool)),
+  );
+  const fixed = [
+    ...BASELINE_CORE_TOOLS.filter(
+      (tool) => !runtime?.allowedTools || runtime.allowedTools.has(tool),
+    ),
+    ...preserved,
+  ];
   if (activation.mountedTools.size > 0) return;
   for (const tool of fixed) activation.mountedTools.add(tool);
   pi.setActiveTools(fixed);

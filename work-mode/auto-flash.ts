@@ -20,7 +20,9 @@ import { getActiveWorkGoal } from "../lib/work-goal-store.js";
 export const AUTO_FLASH_SETTINGS_KEY = "autoFlashModel";
 export const AUTO_CUSTOM_PROMPT_SETTINGS_KEY = "autoCustomPrompt";
 export const AUTO_FLASH_MAX_TOKENS_SETTINGS_KEY = "autoFlashMaxTokens";
-export const DEFAULT_AUTO_FLASH_MAX_TOKENS = 1024;
+export const DEFAULT_AUTO_FLASH_MAX_TOKENS = 4096;
+export const AUTO_FLASH_MIN_TOKENS = 256;
+export const AUTO_FLASH_MAX_TOKENS_CAP = 65536;
 export const AUTO_FLASH_SYSTEM_CONTEXT_PATH = ".agents/auto_flash_system.md";
 export const DEFAULT_AUTO_FLASH_SYSTEM_CONTEXT = `# AUTO_FLASH 预定义审核上下文
 #
@@ -500,32 +502,38 @@ export async function reviewWithAutoFlash(
   ].join("\n");
   const sessionId = autoFlashSessionId(ctx);
 
+  const configuredMaxTokens = getAutoFlashMaxTokens();
+
+  const invokeReview = (maxTokens: number, reasoning: "low" | undefined) =>
+    provider.streamSimple(
+      model,
+      {
+        // streamSimple 接收的是归一化后的 TranscriptContext：系统提示词必须已经
+        // 是消息列表首条的 system 消息。内置适配器只从首条 system 消息读取提示词
+        // （见 anthropic-messages 的 getInitialSystemMessage 用法），此前把
+        // systemPrompt 放在顶层字段会让内置 provider 静默丢掉整段审批指令。
+        messages: [
+          { role: "system", content: systemPrompt, timestamp: 0 },
+          { role: "user", content: prompt, timestamp: 0 },
+        ],
+      } as TranscriptContext,
+      {
+        ...(reasoning ? { reasoning } : {}),
+        maxTokens,
+        signal: request.signal ?? ctx.signal,
+        timeoutMs: 25_000,
+        cacheRetention: AUTO_FLASH_CACHE_RETENTION,
+        ...(sessionId ? { sessionId } : {}),
+        ...(auth.apiKey ? { apiKey: auth.apiKey } : {}),
+        ...(auth.headers ? { headers: auth.headers } : {}),
+        ...(auth.env ? { env: auth.env } : {}),
+      },
+    ).result();
+
   const reviewExecution = (async (): Promise<AutoFlashReviewResult> => {
     try {
-      const response = await provider.streamSimple(
-        model,
-        {
-          // streamSimple 接收的是归一化后的 TranscriptContext：系统提示词必须已经
-          // 是消息列表首条的 system 消息。内置适配器只从首条 system 消息读取提示词
-          // （见 anthropic-messages 的 getInitialSystemMessage 用法），此前把
-          // systemPrompt 放在顶层字段会让内置 provider 静默丢掉整段审批指令。
-          messages: [
-            { role: "system", content: systemPrompt, timestamp: 0 },
-            { role: "user", content: prompt, timestamp: 0 },
-          ],
-        } as TranscriptContext,
-        {
-          reasoning: "low",
-          maxTokens: getAutoFlashMaxTokens(),
-          signal: request.signal ?? ctx.signal,
-          timeoutMs: 15_000,
-          cacheRetention: AUTO_FLASH_CACHE_RETENTION,
-          ...(sessionId ? { sessionId } : {}),
-          ...(auth.apiKey ? { apiKey: auth.apiKey } : {}),
-          ...(auth.headers ? { headers: auth.headers } : {}),
-          ...(auth.env ? { env: auth.env } : {}),
-        },
-      ).result();
+      let usedMaxTokens = configuredMaxTokens;
+      let response = await invokeReview(usedMaxTokens, "low");
       if (response.stopReason === "error" || response.stopReason === "aborted") {
         const detail = response.errorMessage || `provider stopReason=${response.stopReason}`;
         return {
@@ -534,8 +542,29 @@ export async function reviewWithAutoFlash(
           reason: `AUTO_FLASH 调用失败，已拒绝：${detail.slice(0, 300)}`,
         };
       }
-      const decision = parseAutoFlashDecision(assistantText(response));
+      let decision = parseAutoFlashDecision(assistantText(response));
+      if (!decision && response.stopReason === "length") {
+        // 推理模型可能把 maxTokens 消耗在 thinking 上，自动去除低思考限制并扩容重试一次
+        usedMaxTokens = Math.min(AUTO_FLASH_MAX_TOKENS_CAP, Math.max(8_192, configuredMaxTokens * 2));
+        response = await invokeReview(usedMaxTokens, undefined);
+        if (response.stopReason === "error" || response.stopReason === "aborted") {
+          const detail = response.errorMessage || `provider stopReason=${response.stopReason}`;
+          return {
+            allow: false,
+            modelRef,
+            reason: `AUTO_FLASH 调用失败，已拒绝：${detail.slice(0, 300)}`,
+          };
+        }
+        decision = parseAutoFlashDecision(assistantText(response));
+      }
       if (!decision) {
+        if (response.stopReason === "length") {
+          return {
+            allow: false,
+            modelRef,
+            reason: `AUTO_FLASH 输出达到 maxTokens(${usedMaxTokens}) 被截断，未能生成完整 JSON；可用 /auto_max_tokens 调大上限：${modelRef}`,
+          };
+        }
         return {
           allow: false,
           modelRef,
@@ -677,7 +706,41 @@ export function registerAutoAddPrmtCommand(pi: ExtensionAPI): void {
   });
 }
 
+export function registerAutoMaxTokensCommand(pi: ExtensionAPI): void {
+  pi.registerCommand("auto_max_tokens", {
+    description: `配置 AUTO_FLASH 最大输出 token 限制（默认 ${DEFAULT_AUTO_FLASH_MAX_TOKENS}）: /auto_max_tokens <数字> | default`,
+    handler: async (args, ctx) => {
+      const value = args.trim().toLowerCase();
+      if (!value) {
+        ctx.ui.notify(
+          `当前 AUTO_FLASH maxTokens = ${getAutoFlashMaxTokens()}（默认 ${DEFAULT_AUTO_FLASH_MAX_TOKENS}）。用法: /auto_max_tokens <256-${AUTO_FLASH_MAX_TOKENS_CAP}> | default`,
+          "info",
+        );
+        return;
+      }
+      if (value === "default" || value === "reset") {
+        setAutoFlashMaxTokens(undefined);
+        clearReviewCache();
+        ctx.ui.notify(`AUTO_FLASH maxTokens 已重置为默认值 ${DEFAULT_AUTO_FLASH_MAX_TOKENS}`, "info");
+        return;
+      }
+      const parsed = Number(value);
+      if (!Number.isInteger(parsed) || parsed < AUTO_FLASH_MIN_TOKENS || parsed > AUTO_FLASH_MAX_TOKENS_CAP) {
+        ctx.ui.notify(
+          `无效的 token 数量: "${args.trim()}"；请输入 ${AUTO_FLASH_MIN_TOKENS}–${AUTO_FLASH_MAX_TOKENS_CAP} 之间的整数，或 default`,
+          "error",
+        );
+        return;
+      }
+      setAutoFlashMaxTokens(parsed);
+      clearReviewCache();
+      ctx.ui.notify(`AUTO_FLASH maxTokens 已设为 ${parsed}`, "info");
+    },
+  });
+}
+
 export function registerAutoFlashCommand(pi: ExtensionAPI): void {
   registerAutoModelCommand(pi);
   registerAutoAddPrmtCommand(pi);
+  registerAutoMaxTokensCommand(pi);
 }

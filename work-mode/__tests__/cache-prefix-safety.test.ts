@@ -1,203 +1,217 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { setupCore } from "../core.js";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
-  getExecutionContext,
-  initializeExecutionContext,
-  setExecutionContext,
-} from "../../lib/execution-context.js";
-import { registerCapability } from "../../lib/capability-router.js";
+  createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager,
+} from "@earendil-works/pi-coding-agent";
+import { setupCore } from "../core.js";
+import { setupRequirementsContinuity } from "../requirements-continuity.js";
+import { getExecutionContext, initializeExecutionContext, setExecutionContext } from "../../lib/execution-context.js";
+import { STABLE_CONTEXT_ENTRY } from "../../lib/stable-context.js";
+import { deliverAgentMessage } from "../../lib/agent-bus.js";
+import registerParallelAgent from "../../parallel-agent.js";
+import registerLongAttentionPs from "../../long-attention-ps.js";
 import { createOpenAITolerantStream } from "../../stream-compat/lib/tolerant-stream.js";
-import { convertToLlm } from "../../node_modules/@earendil-works/pi-coding-agent/dist/core/messages.js";
 
 type Handler = (event: any, ctx: any) => any;
 
 function harness() {
-  const session: object = {};
-  initializeExecutionContext(
-    { phase: "work", autonomy: "guarded", cwd: "/workspace", ledger: "off" },
-    session,
-  );
-
+  const manager = SessionManager.inMemory("/workspace");
+  initializeExecutionContext({ phase: "work", autonomy: "guarded", cwd: "/workspace", ledger: "off" }, manager);
   const handlers = new Map<string, Handler[]>();
-  const mockPi = {
+  const pi: any = {
     on: (name: string, handler: Handler) => {
       const list = handlers.get(name) ?? [];
       list.push(handler);
       handlers.set(name, list);
     },
-    registerCommand: () => {},
-    registerTool: () => {},
-    appendEntry: () => {},
-    setActiveTools: () => {},
-    getActiveTools: () => [],
+    registerCommand: () => {}, registerTool: () => {}, appendEntry: () => {},
+    setActiveTools: () => {}, getActiveTools: () => [],
   };
-  const mockCtx = {
-    cwd: "/workspace",
-    sessionManager: session,
-    ui: { setStatus: () => {}, notify: () => {} },
+  const ctx: any = { cwd: "/workspace", sessionManager: manager, ui: { setStatus: () => {}, notify: () => {} } };
+  setupCore(pi, { phase: "work", isSubAgent: false }, { resetForNewTurn: () => {} });
+  const before = async (prompt = "task") => {
+    const event: any = { prompt, systemPrompt: "BASE", systemPromptOptions: { sections: {} } };
+    const messages: any[] = [];
+    for (const handler of handlers.get("before_agent_start") ?? []) {
+      const result = await handler(event, ctx);
+      assert.equal(result?.systemPrompt, undefined);
+      if (result?.message) messages.push(result.message);
+    }
+    return { event, messages };
   };
-
-  setupCore(mockPi as any, { phase: "work", isSubAgent: false }, {
-    resetForNewTurn: () => {},
-  });
-
-  const first = (name: string): Handler => {
-    const list = handlers.get(name);
-    assert.ok(list && list.length > 0, `expected a ${name} handler to be registered`);
-    return list[0];
+  const commit = (messages: any[]) => {
+    for (const m of messages) manager.appendCustomMessageEntry(m.customType, m.content, m.display, m.details);
   };
-
-  const setRuntime = (patch: Record<string, unknown>) => {
-    setExecutionContext(
-      { ...getExecutionContext(session), ...patch } as any,
-      session,
-    );
-  };
-
-  return { first, mockCtx, setRuntime };
+  const setRuntime = (patch: Record<string, unknown>) => setExecutionContext({ ...getExecutionContext(manager), ...patch } as any, manager);
+  return { manager, before, commit, setRuntime, handlers };
 }
 
-function directiveOf(messages: any[]): string {
-  const last = messages[messages.length - 1];
-  assert.equal(typeof last?.content, "string");
-  return last.content as string;
-}
-
-/** 系统提示词头部的可变部分（结构化 section）快照。 */
-async function headSections(handler: Handler, ctx: any) {
-  // 事件对象刻意保持宽松类型：本测试断言的是处理器对它的实际写入，
-  // 用结构化类型会让 TS 提前判定这些属性不存在。
-  const event: any = {
-    systemPrompt: "BASE",
-    systemPromptOptions: { sections: {} as Record<string, string> },
-  };
-  const result = await handler(event, ctx);
-  return { result, event };
-}
-
-test("before_agent_start never replaces the system prompt head", async () => {
-  registerCapability({
-    id: "cache_prefix_probe",
-    name: "Cache Prefix Probe",
-    summary: "Probe capability used by the cache-prefix regression test.",
-    keywords: ["probe"],
-    phases: ["work"],
-    tools: ["cache_prefix_probe_tool"],
-    usageDoc: "probe",
-  });
-
-  const { first, mockCtx } = harness();
-  const { result, event } = await headSections(first("before_agent_start"), mockCtx);
-
-  // 不再走 forceSystemPrompt：内核的 sections 差分机制保持可用。
-  assert.equal(result, undefined, "before_agent_start must not return a systemPrompt override");
-  assert.equal(event.systemPromptOptions.forceSystemPrompt, undefined);
-
-  assert.deepEqual(event.systemPromptOptions.sections, {}, "capability catalog must not enter the system head");
+test("before_agent_start appends a native directive without replacing the system prompt head", async () => {
+  const h = harness();
+  const result = await h.before();
+  assert.equal(result.event.systemPromptOptions.forceSystemPrompt, undefined);
+  assert.deepEqual(result.event.systemPromptOptions.sections, {});
+  assert.equal(result.messages.length, 1);
+  assert.equal(result.messages[0].customType, STABLE_CONTEXT_ENTRY);
+  assert.equal(h.handlers.has("context"), false, "runtime state must never rewrite request history");
 });
 
-test("runtime state changes leave the system prompt head byte-identical", async () => {
-  registerCapability({
-    id: "cache_prefix_probe",
-    name: "Cache Prefix Probe",
-    summary: "Probe capability used by the cache-prefix regression test.",
-    keywords: ["probe"],
-    phases: ["work"],
-    tools: ["cache_prefix_probe_tool"],
-    usageDoc: "probe",
-  });
-
-  const { first, mockCtx, setRuntime } = harness();
-  const handler = first("before_agent_start");
-
-  setRuntime({
-    autonomy: "guarded",
-    ledger: "off",
-    approval: { interactive: true, preauthorized: false, inheritToChildren: false, autoAll: false },
-  });
-  const guarded = await headSections(handler, mockCtx);
-
-  setRuntime({
-    autonomy: "auto",
-    ledger: "work_goal",
-    goalId: "goal-1",
-    approval: { interactive: false, preauthorized: true, inheritToChildren: true, autoAll: true },
-  });
-  const auto = await headSections(handler, mockCtx);
-
-  // 授权档位、审计开关、auto_all 全部翻转后，头部 section 必须完全不变。
-  assert.deepEqual(auto.event.systemPromptOptions.sections, guarded.event.systemPromptOptions.sections);
-  assert.equal(auto.event.systemPromptOptions.forceSystemPrompt, undefined);
-  assert.equal(guarded.event.systemPromptOptions.forceSystemPrompt, undefined);
+test("authorization and audit changes leave the system prompt head byte-identical", async () => {
+  const h = harness();
+  const guarded = await h.before();
+  h.setRuntime({ autonomy: "auto", ledger: "work_goal", goalId: "goal-1", approval: { interactive: false, preauthorized: true, inheritToChildren: true, autoAll: true } });
+  const auto = await h.before();
+  assert.deepEqual(auto.event, guarded.event);
+  assert.notEqual(auto.messages[0].content, guarded.messages[0].content);
 });
 
-test("the runtime directive is injected at the tail and tracks runtime state", async () => {
-  const { first, mockCtx, setRuntime } = harness();
-  const handler = first("context");
-
-  setRuntime({
-    autonomy: "guarded",
-    ledger: "off",
-    approval: { interactive: true, preauthorized: false, inheritToChildren: false, autoAll: false },
-  });
-  const history = [{ role: "user", content: "hi" }];
-  const guarded = await handler({ messages: history }, mockCtx);
-
-  // 纯尾部追加：既有历史原样保留，且不就地修改传入数组。
-  assert.equal(history.length, 1, "the incoming message list must not be mutated in place");
-  assert.equal(guarded.messages.length, 2);
-  assert.equal(guarded.messages[0].content, "hi");
-  const guardedText = directiveOf(guarded.messages);
-  assert.ok(guardedText.startsWith("<pi_runtime_directive>"));
-  assert.ok(guardedText.includes('approval="ask_risky"'));
-  assert.ok(guardedText.includes("Pi workflow runtime:"));
-
-  setRuntime({
-    autonomy: "auto",
-    ledger: "off",
-    approval: { interactive: false, preauthorized: true, inheritToChildren: true, autoAll: false },
-  });
-  const auto = await handler({ messages: history }, mockCtx);
-  const autoText = directiveOf(auto.messages);
-  assert.ok(autoText.includes('approval="never_ask"'));
-  assert.notEqual(autoText, guardedText, "the directive must reflect the current runtime state");
-  assert.equal(auto.messages[1].content, guardedText, "the old directive must remain in its original position");
+test("runtime changes append a new message while the native SDK retains the old one", async () => {
+  const h = harness();
+  h.manager.appendMessage({ role: "user", content: "hi", timestamp: 0 });
+  const guarded = await h.before();
+  assert.match(guarded.messages[0].content, /approval="ask_risky"/);
+  h.commit(guarded.messages);
+  const previous = h.manager.buildSessionProjection().messages;
+  assert.equal((await h.before()).messages.length, 0, "unchanged profiles must not append another message");
+  h.setRuntime({ autonomy: "auto", approval: { interactive: false, preauthorized: true, inheritToChildren: true, autoAll: false } });
+  h.manager.appendMessage({ role: "user", content: "continue", timestamp: 1 });
+  const auto = await h.before();
+  assert.match(auto.messages[0].content, /approval="never_ask"/);
+  h.commit(auto.messages);
+  assert.deepEqual(h.manager.buildSessionProjection().messages.slice(0, previous.length), previous);
 });
 
-test("actual HTTP payloads preserve the whole preceding request across tool loops and authorization changes", async () => {
-  const { first, mockCtx, setRuntime } = harness();
-  const context = first("context");
+/** Real SDK lifecycle, real stream adapter and real HTTP serialization; only the
+ * remote response is offline. No manual reinsertion of extension messages. */
+async function verifyNativeContext(compaction: boolean) {
+  const directory = mkdtempSync(join(tmpdir(), "pi-native-context-"));
+  writeFileSync(join(directory, "fixture.txt"), compaction ? "Synthetic read record\n".repeat(20_000) : "Synthetic read result");
+  const settings = SettingsManager.inMemory({ compaction: { enabled: compaction, reserveTokens: 1024, keepRecentTokens: 128 }, steeringMode: "one-at-a-time", retry: { enabled: false }, cacheWarming: "off" });
+  const runtime = await ModelRuntime.create({ modelsPath: null, authPath: join(directory, "auth.json"), refreshOnCreate: false });
+  runtime.registerProvider("offline", {
+    baseUrl: "https://example.invalid/v1", api: "offline-context-tolerant", apiKey: "offline-test",
+    streamSimple: createOpenAITolerantStream(),
+    models: [{ id: "cache-probe", name: "Offline cache probe", reasoning: false, input: ["text"],
+      contextWindow: compaction ? 8192 : 65_536, maxTokens: 256, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }],
+  });
+  const state = { phase: "work" as const, isSubAgent: false };
+  const contract = (objective: string) => ({ status: "accepted", objective, scope: [], outOfScope: [], constraints: [], assumptions: [], acceptance: ["Preserve the sent prefix"], risks: [] });
+  const loader = new DefaultResourceLoader({
+    cwd: directory, agentDir: directory, settingsManager: settings,
+    noExtensions: true, noContextFiles: true, noSkills: true, noPromptTemplates: true, noThemes: true,
+    systemPrompt: "Fixed offline system prompt",
+    extensionFactories: [
+      registerLongAttentionPs,
+      registerParallelAgent,
+      (pi) => { setupRequirementsContinuity(pi); setupCore(pi, state, { resetForNewTurn: () => {} }); },
+      (pi) => {
+        pi.on("session_start", () => pi.appendEntry("work-contract-state", contract("Original task")));
+        if (compaction) {
+          pi.on("turn_end", (event) => ({ entries: [...event.entries, { type: "custom", customType: "compact-cut-point" }] }));
+          // Only summary generation is offline. The SDK owns the real automatic
+          // trigger, persisted compaction and queued continuation.
+          pi.on("session_before_compact", (event) => ({ compaction: {
+            summary: "Compacted synthetic task", firstKeptEntryId: event.branchEntries.at(-1)!.id,
+            tokensBefore: event.preparation.tokensBefore,
+          } }));
+        }
+        pi.on("tool_result", (_event, ctx) => {
+          pi.appendEntry("work-contract-state", contract("Updated after read"));
+          const current = getExecutionContext(ctx.sessionManager);
+          setExecutionContext({ ...current, autonomy: "auto", approval: { ...current.approval, interactive: false, preauthorized: true } }, ctx.sessionManager);
+          const delivered = deliverAgentMessage("offline-worker", "main", "response", "Result delivered after read", { ownerSessionId: current.sessionId });
+          assert.equal(delivered.status, "queued");
+        });
+      },
+    ],
+  });
+  await loader.reload();
+  assert.deepEqual(loader.getExtensions().errors, []);
+  for (const extension of loader.getExtensions().extensions) {
+    assert.equal(extension.handlers.has("context"), false, "production appenders must not project request messages");
+  }
+  const { session } = await createAgentSession({ cwd: directory, agentDir: directory, modelRuntime: runtime,
+    model: runtime.getModel("offline", "cache-probe")!, thinkingLevel: "off", settingsManager: settings,
+    sessionManager: SessionManager.inMemory(directory), resourceLoader: loader });
+  const errors: unknown[] = [];
+  await session.bindExtensions({ onError: (error) => errors.push(error) });
   const payloads: any[] = [];
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async (_url, init) => {
     payloads.push(JSON.parse(String(init?.body)));
-    return new Response('data: {"choices":[{"delta":{"content":"OK"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":1,"total_tokens":11}}\n\ndata: [DONE]\n\n');
-  };
-  const model: any = { id: "probe", provider: "probe", api: "probe", baseUrl: "https://example.invalid/v1", cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
-  const history: any[] = [{ role: "user", content: "Initial task", timestamp: 0 }];
-  const send = async () => {
-    const result = await context({ messages: history }, mockCtx);
-    return createOpenAITolerantStream()(model, { systemPrompt: "Fixed system", messages: convertToLlm(result?.messages ?? history) }, { apiKey: "offline", sessionId: "stable" }).result();
+    const delta = payloads.length === 1
+      ? { tool_calls: [{ index: 0, id: "call_read", type: "function", function: { name: "read", arguments: JSON.stringify({ path: "fixture.txt" }) } }] }
+      : { content: "OK" };
+    return new Response(`data: ${JSON.stringify({ choices: [{ delta, finish_reason: payloads.length === 1 ? "tool_calls" : "stop" }], usage: { prompt_tokens: 10, completion_tokens: 1, total_tokens: 11 } })}\n\ndata: [DONE]\n\n`);
   };
   try {
-    await send();
-    history.push({ role: "assistant", content: [{ type: "toolCall", id: "call_1", name: "read", arguments: { path: "README.md" } }], stopReason: "toolUse", timestamp: 1 });
-    history.push({ role: "toolResult", toolCallId: "call_1", toolName: "read", content: [{ type: "text", text: "Synthetic result" }], timestamp: 2 });
-    await send();
-    setRuntime({ autonomy: "auto", approval: { interactive: false, preauthorized: true, inheritToChildren: true, autoAll: false } });
-    history.push({ role: "assistant", content: [{ type: "text", text: "Reviewed" }], stopReason: "stop", timestamp: 3 });
-    history.push({ role: "user", content: "Continue", timestamp: 4 });
-    await send();
-    for (let index = 1; index < payloads.length; index++) {
-      const previous = payloads[index - 1];
-      assert.equal(JSON.stringify(payloads[index].messages.slice(0, previous.messages.length)), JSON.stringify(previous.messages));
-      assert.equal(payloads[index].prompt_cache_key, previous.prompt_cache_key);
+    await session.prompt("/ps clear");
+    await session.prompt("/ps add Preserve the cache prefix --priority=critical --expires=session");
+    const owner = getExecutionContext(session.sessionManager).sessionId;
+    assert.equal(deliverAgentMessage("offline-worker", "main", "response", "Initial worker result", { ownerSessionId: owner }).status, "queued");
+    await session.prompt("Read fixture.txt and continue the task");
+    assert.deepEqual(errors, []);
+    const snapshot = session.sessionManager.buildSessionProjection().messages;
+    for (const message of snapshot) {
+      if (message.role === "assistant") assert.notEqual(message.stopReason, "error", message.errorMessage ?? "Native provider request failed");
     }
-    assert.equal(payloads[1].messages.filter((m: any) => m.content?.startsWith("<pi_runtime_directive>")).length, 1, "unchanged state must not append another directive");
-    assert.equal(payloads[2].messages.filter((m: any) => m.content?.startsWith("<pi_runtime_directive>")).length, 2, "state changes append a new directive after preserving the old one");
-    const count = payloads.length;
-    await send();
-    assert.equal(JSON.stringify(payloads[count]), JSON.stringify(payloads[count - 1]), "an unchanged repeated request must be byte-identical");
-  } finally { globalThis.fetch = originalFetch; }
-});
+    assert.equal(payloads.length, 2, "boundary messages must not cause an extra request after the final answer");
+    const branch = session.sessionManager.getBranch();
+    const stored = branch.filter((entry) => entry.type === "custom_message" && entry.customType === STABLE_CONTEXT_ENTRY);
+    assert.deepEqual(new Set(stored.flatMap((entry: any) => entry.details.channels ?? [entry.details.channel])), new Set(["runtime", "requirements", "ps", "agent-message"]));
+    assert.equal(session.sessionManager.getBranch().some((entry) => entry.type === "custom" && entry.customType === STABLE_CONTEXT_ENTRY), false);
+    const transcript: any[] = branch.flatMap((entry: any) => entry.type === "message" ? [entry.message] : entry.type === "custom_message" ? [entry] : []);
+    const readResultIndex = transcript.findIndex((m: any) => m.role === "toolResult" && m.toolCallId === "call_read");
+    const changedRuntimeIndex = transcript.findIndex((m: any) => m.type === "custom_message" && m.details?.channel === "runtime" && m.content.includes('approval="never_ask"'));
+    assert.ok(readResultIndex >= 0 && changedRuntimeIndex > readResultIndex, "updates must land after the completed tool exchange");
+    const nativeToolCall = transcript.findIndex((m: any) => m.role === "assistant" && m.stopReason === "toolUse");
+    assert.equal(readResultIndex, nativeToolCall + 1, "no custom message may split a tool call from its result");
+    if (compaction) {
+      assert.equal(branch.filter((entry) => entry.type === "compaction").length, 1);
+      const afterCompact = JSON.stringify(payloads[1].messages);
+      assert.match(afterCompact, /Compacted synthetic task/);
+      assert.match(afterCompact, /approval=\\"never_ask\\"/);
+      assert.match(afterCompact, /Updated after read/);
+      assert.match(afterCompact, /fixture\.txt/, "the first post-compaction request must include the fresh checkpoint's file evidence");
+    }
+
+    await session.prompt("/ps clear");
+    await session.prompt("/work");
+    await session.prompt("Continue with the same history");
+    assert.equal(payloads.length, 3);
+    assert.deepEqual(errors, []);
+    assert.deepEqual(session.sessionManager.buildSessionProjection().messages.slice(0, snapshot.length), snapshot);
+    for (let i = 1; i < payloads.length; i++) {
+      const previous = payloads[i - 1];
+      if (!compaction || i > 1) assert.equal(JSON.stringify(payloads[i].messages.slice(0, previous.messages.length)), JSON.stringify(previous.messages), `request ${i + 1} must retain the complete preceding HTTP message prefix`);
+      assert.deepEqual(payloads[i].tools, previous.tools);
+      assert.equal(payloads[i].prompt_cache_key, previous.prompt_cache_key);
+    }
+    const requestText = JSON.stringify(payloads.at(-1).messages);
+    if (!compaction) {
+      assert.match(requestText, /Initial worker result/);
+      assert.match(requestText, /Result delivered after read/);
+      assert.match(requestText, /Original task/);
+    }
+    assert.match(requestText, /Updated after read/);
+    assert.match(requestText, /Earlier PS injections are historical/);
+    assert.equal(stored.filter((entry: any) => entry.details.channel === "agent-message").length, 2, "each pending batch must be persisted exactly once");
+    if (compaction) {
+      await session.compact();
+      assert.equal(payloads.length, 3, "manual compaction must restore context without forcing a provider request");
+      const restored = session.sessionManager.buildSessionProjection().messages;
+      const snapshotMessage = restored.find((m: any) => m.customType === STABLE_CONTEXT_ENTRY && m.details?.channels?.includes("runtime"));
+      assert.ok(snapshotMessage, "manual compaction must persist its current snapshot immediately");
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+    session.dispose();
+    runtime.unregisterProvider("offline");
+  }
+}
+
+test("native tool loops preserve complete HTTP prefixes for all four context channels", () => verifyNativeContext(false));
+test("native automatic and manual compaction restore context before the next request without extra turns", () => verifyNativeContext(true));

@@ -1,7 +1,7 @@
 /** Session-local implementations behind the fixed call_capability transport. */
-import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, ExtensionToolContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { validateToolArguments, type JsonObject } from "@earendil-works/pi-ai";
-import { BASELINE_CORE_TOOLS, findCapabilityByTool, getCapability, getDefaultActivationState } from "./capability-router.js";
+import { BASELINE_CORE_TOOLS, findCapabilityByTool, getCapability, getDefaultActivationState, getRegisteredCapabilities } from "./capability-router.js";
 import { getExecutionContext, withSessionScope } from "./execution-context.js";
 import { getSessionRuntime } from "./session-runtime.js";
 
@@ -61,20 +61,23 @@ export function capabilityToolRegistry(pi: ExtensionAPI, capability?: string): P
 function admittedOperation(name: string, ctx: ExtensionContext): Operation {
   const runtime = getSessionRuntime(ctx.sessionManager);
   if (!runtime) throw new Error("Capability call requires an initialized session.");
-  if (BASELINE_CORE_TOOLS.includes(name)) throw new Error("Use the native baseline tool directly.");
+  if (BASELINE_CORE_TOOLS.includes(name)) throw new Error(`'${name}' is a baseline core tool; call '${name}' directly instead of call_capability.`);
   const operation = sessions.get(ctx.sessionManager)?.get(name);
-  if (!operation) throw new Error(`Unknown capability operation: ${name}`);
+  if (!operation) {
+    const known = [...(sessions.get(ctx.sessionManager)?.keys() ?? [])].sort().join(", ");
+    throw new Error(`Unknown capability operation '${name}'.${known ? ` Available operations: ${known}` : ""}`);
+  }
   const manifest = operation.capability ? getCapability(operation.capability) : findCapabilityByTool(name);
-  if (!manifest) throw new Error(`Operation has no capability manifest: ${name}`);
+  if (!manifest) throw new Error(`Operation '${name}' has no capability manifest.`);
   if (!getDefaultActivationState(ctx.sessionManager).activated.has(manifest.id)) {
-    throw new Error(`Load capability '${manifest.id}' before calling '${name}'.`);
+    throw new Error(`Capability '${manifest.id}' is not loaded yet. First call load_capability({ capability: "${manifest.id}" }), then retry '${name}'.`);
   }
   const phase = getExecutionContext(ctx.sessionManager).phase;
   if (phase === "chat" || !(manifest.phases ?? ["work"]).includes(phase)) {
-    throw new Error(`Operation '${name}' is unavailable in ${phase}.`);
+    throw new Error(`Operation '${name}' (capability '${manifest.id}') is unavailable in ${phase.toUpperCase()} phase.`);
   }
   if (runtime.allowedTools && !runtime.allowedTools.has(name)) {
-    throw new Error(`Operation '${name}' exceeds the child tool ceiling.`);
+    throw new Error(`Operation '${name}' exceeds this child session's allowedTools ceiling.`);
   }
   return operation;
 }
@@ -82,23 +85,31 @@ function admittedOperation(name: string, ctx: ExtensionContext): Operation {
 export function resolveCapabilityCall(raw: unknown, ctx: ExtensionContext): ResolvedCall {
   const args = raw as { capability?: unknown; operation?: unknown; arguments?: unknown } | undefined;
   if (!args || typeof args.capability !== "string" || typeof args.operation !== "string") {
-    throw new Error("call_capability requires capability and operation names.");
+    const caps = getRegisteredCapabilities().map((c) => c.id).sort().join(", ");
+    throw new Error(`call_capability requires { capability, operation, arguments }. Available capabilities: [${caps}]. Call load_capability({ capability }) first.`);
   }
   const operation = admittedOperation(args.operation, ctx);
   const manifest = operation.capability ? getCapability(operation.capability) : findCapabilityByTool(args.operation);
-  if (manifest?.id !== args.capability) throw new Error("Capability does not own this operation.");
+  if (manifest?.id !== args.capability) {
+    throw new Error(
+      manifest
+        ? `Operation '${args.operation}' belongs to capability '${manifest.id}', not '${args.capability}'.`
+        : `Capability '${args.capability}' does not own '${args.operation}'.`,
+    );
+  }
   const supplied = args.arguments ?? {};
   const prepared = operation.definition.prepareArguments?.(supplied) ?? supplied;
   if (!prepared || typeof prepared !== "object" || Array.isArray(prepared)) {
-    throw new Error(`Arguments do not match the schema for '${args.operation}'.`);
+    throw new Error(`Arguments for '${args.operation}' must be a JSON object. Expected schema: ${JSON.stringify(operation.definition.parameters)}`);
   }
   let input: Record<string, unknown>;
   try {
     // Preserve native validation, including optional-null normalization and
     // schema coercion. The permission guard reviews these exact final values.
     input = validateToolArguments(operation.definition, { type: "toolCall", id: "capability-validation", name: args.operation, arguments: prepared as JsonObject });
-  } catch {
-    throw new Error(`Arguments do not match the schema for '${args.operation}'.`);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(`Invalid arguments for '${args.operation}': ${detail.slice(0, 300)}`);
   }
   return { ...operation, input, operation: args.operation, raw: JSON.stringify(raw) };
 }
@@ -116,7 +127,7 @@ export function discardCapabilityApproval(ctx: ExtensionContext, id: string): vo
 
 export async function executeCapabilityCall(
   id: string, raw: unknown, signal: AbortSignal | undefined,
-  onUpdate: Parameters<ToolDefinition["execute"]>[3], ctx: ExtensionContext,
+  onUpdate: Parameters<ToolDefinition["execute"]>[3], ctx: ExtensionToolContext,
 ) {
   const pending = approvals.get(ctx.sessionManager);
   const approved = pending?.get(id);

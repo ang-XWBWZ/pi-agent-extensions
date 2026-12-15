@@ -76,11 +76,15 @@ function shortPurpose(purpose: string | undefined): string {
   return value.length > 180 ? value.slice(0, 177) + "..." : value;
 }
 
+function shouldUseBusFallback(ctx: ExtensionContext, isSubAgent: boolean): boolean {
+  return isSubAgent && (ctx as { mode?: string }).mode !== "rpc";
+}
+
 async function rejectionChoice(
   ctx: ExtensionContext,
   isSubAgent: boolean,
 ): Promise<RejectionDecision> {
-  const reason = isSubAgent
+  const reason = shouldUseBusFallback(ctx, isSubAgent)
     ? await requestInput("拒绝原因（必填）", "请说明为什么拒绝此审批")
     : await ctx.ui.input("拒绝原因（必填）", "请说明为什么拒绝此审批");
   return {
@@ -110,7 +114,7 @@ export async function showActionConfirm(
         ? ["仅允许本次", "始终允许此操作", "拒绝并说明原因"]
         : ["仅允许本次", "拒绝并说明原因"];
 
-  if (isSubAgent) {
+  if (shouldUseBusFallback(ctx, isSubAgent)) {
     const choice = await requestConfirm("bash", title, target, options);
     if (choice === "仅允许本次") return "yes";
     if (choice === "拒绝并说明原因") return rejectionChoice(ctx, true);
@@ -123,7 +127,7 @@ export async function showActionConfirm(
   if (typeof ctx.ui?.select !== "function") return "no";
   const choice = await ctx.ui.select(title, options);
   if (choice === "仅允许本次") return "yes";
-  if (choice === "拒绝并说明原因") return rejectionChoice(ctx, false);
+  if (choice === "拒绝并说明原因") return rejectionChoice(ctx, isSubAgent);
   if (choice === "阻止") return "no";
   if (choice === undefined) return "no";
   if (choice === "编辑后执行") return "edit";
@@ -145,7 +149,7 @@ export async function showPathConfirm(
     ? ["仅允许本次", "始终允许此路径", "拒绝并说明原因"]
     : ["仅允许本次", "拒绝并说明原因"];
 
-  if (isSubAgent) {
+  if (shouldUseBusFallback(ctx, isSubAgent)) {
     const choice = await requestConfirm("path", title, path, options);
     if (choice === "仅允许本次") return "yes";
     if (choice === "始终允许此路径") return "always";
@@ -158,7 +162,7 @@ export async function showPathConfirm(
   const choice = await ctx.ui.select(title, options);
   if (choice === "仅允许本次") return "yes";
   if (choice === "始终允许此路径") return "always";
-  if (choice === "拒绝并说明原因") return rejectionChoice(ctx, false);
+  if (choice === "拒绝并说明原因") return rejectionChoice(ctx, isSubAgent);
   if (choice === "阻止") return "no";
   return "no";
 }
@@ -205,9 +209,19 @@ export async function showAutoFlashFallbackConfirm(
   let choice: string | undefined;
   let hasNavigated = false;
 
-  if (isSubAgent) {
-    // 子 Agent 审批进入前端队列排队，排队等待时间不消耗用户决策倒计时，给予充足的排队与决策窗口
+  if (shouldUseBusFallback(ctx, isSubAgent)) {
+    // 兼容进程内旧路径：进入前端队列排队，排队等待时间不消耗用户决策倒计时
     choice = await requestConfirm("bash", title, request.command, options, Math.max(timeoutMs, resetTimeoutMs));
+  } else if (isSubAgent && (ctx as { mode?: string }).mode === "rpc") {
+    // RPC 真实子进程：通过原生 extension_ui_request 排队到主进程 UI，给予排队与决策窗口
+    try {
+      const rpcBudget = Math.max(timeoutMs, resetTimeoutMs);
+      choice = await ctx.ui.select(title, options, {
+        signal: AbortSignal.timeout(rpcBudget),
+      });
+    } catch {
+      choice = undefined;
+    }
   } else {
     // 主 Agent 本地直接弹窗，启动超时倒计时与上下导航监听
     const timeoutController = new AbortController();
@@ -346,7 +360,7 @@ export async function confirmAndRemember(
       allowRemember,
     );
     if (action === "edit" && onEdit) {
-      if (isSubAgent) {
+      if (shouldUseBusFallback(ctx, isSubAgent)) {
         const edited = await requestInput("编辑后执行 (Enter确认/Esc取消)", target);
         if (edited && edited.trim()) {
           onEdit(edited.trim());
@@ -354,7 +368,11 @@ export async function confirmAndRemember(
         }
         return false;
       }
-      const edited = await ctx.ui.editor("编辑后执行 (Esc 取消)", target);
+      const edited = typeof ctx.ui?.editor === "function"
+        ? await ctx.ui.editor("编辑后执行 (Esc 取消)", target)
+        : typeof ctx.ui?.input === "function"
+          ? await ctx.ui.input("编辑后执行 (Enter确认/Esc取消)", target)
+          : undefined;
       if (edited && edited.trim()) {
         onEdit(edited.trim());
         return "dialog";

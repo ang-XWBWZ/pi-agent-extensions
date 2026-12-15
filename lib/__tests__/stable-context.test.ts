@@ -1,93 +1,132 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
-import { projectStableContext, STABLE_CONTEXT_ENTRY } from "../stable-context.js";
+import { registerContextAppender, STABLE_CONTEXT_ENTRY } from "../stable-context.js";
+
+type Handler = (event: any, ctx: any) => any;
 
 function harness(manager = SessionManager.inMemory("/workspace")) {
-  const pi: any = { appendEntry: (name: string, data: unknown) => manager.appendCustomEntry(name, data) };
+  const handlers = new Map<string, Handler[]>();
+  const updates = new Map<string, any>();
   const ctx: any = { sessionManager: manager };
-  const project = (messages: any[], channel: string, content?: string, options = {}) =>
-    projectStableContext(pi, ctx, messages, channel, content, options);
-  return { manager, project };
+  const pi: any = { on: (name: string, handler: Handler) => {
+    const list = handlers.get(name) ?? [];
+    list.push(handler);
+    handlers.set(name, list);
+  } };
+  for (const channel of ["runtime", "requirements", "ps", "agent-message"]) {
+    registerContextAppender(pi, channel, () => updates.get(channel));
+  }
+  const start = (prompt: string) => {
+    const results = (handlers.get("before_agent_start") ?? []).map((handler) => handler({ prompt }, ctx));
+    manager.appendMessage({ role: "user", content: prompt, timestamp: 1 });
+    for (const result of results) if (result?.message) {
+      const { customType, content, display, details } = result.message;
+      manager.appendCustomMessageEntry(customType, content, display, details);
+    }
+  };
+  const finish = () => {
+    // Pi previews earlier handlers' drafts before invoking the next handler.
+    let entries: any[] = [{ type: "custom", customType: "other-boundary-entry", data: {} }];
+    for (const handler of handlers.get("turn_end") ?? []) {
+      const preview = SessionManager.inMemory("/workspace", undefined, [manager.getHeader()!, ...manager.getBranch()]);
+      for (const draft of entries) {
+        if (draft.type === "custom_message") preview.appendCustomMessageEntry(draft.customType, draft.content, draft.display, draft.details);
+      }
+      const result = handler({ entries, context: { contextMessages: preview.buildSessionProjection().messages } }, ctx);
+      assert.equal(result?.continue, undefined, "reminders must not force another provider request");
+      if (result?.entries) entries = result.entries;
+    }
+    assert.equal(entries[0].customType, "other-boundary-entry", "earlier boundary drafts must survive");
+    for (const draft of entries) {
+      if (draft.type === "custom_message") manager.appendCustomMessageEntry(draft.customType, draft.content, draft.display, draft.details);
+    }
+  };
+  assert.equal(handlers.has("context"), false, "appenders must never transform request history");
+  return { manager, updates, start, finish, messages: () => manager.buildSessionProjection().messages };
 }
 
-const user = (text: string, timestamp = 1): any => ({ role: "user", content: text, timestamp });
-
-test("all injection channels keep their original order as raw history grows", () => {
+test("native messages from all four channels stay in the transcript as history grows", () => {
   const h = harness();
-  const history = [user("task")];
-  let first = h.project(history, "ps", "PS");
-  first = h.project(first, "agent-message", "Agent result", { repeat: true });
-  first = h.project(first, "requirements", "Contract v1");
-  first = h.project(first, "runtime", "Guarded");
-  assert.equal(history.length, 1);
-
-  const nextHistory = [...history, user("tool result", 2)];
-  let second = h.project(nextHistory, "ps", "PS");
-  second = h.project(second, "agent-message");
-  second = h.project(second, "requirements", "Contract v2");
-  second = h.project(second, "runtime", "Auto");
-  assert.deepEqual(second.slice(0, first.length), first, "the entire previous request must remain a prefix");
-  assert.deepEqual(second.slice(first.length).map((m: any) => m.content), ["tool result", "Contract v2", "Auto"]);
-  assert.equal(h.project(second, "runtime", "Auto"), second, "unchanged projections are idempotent");
-});
-
-test("clear notices append without removing a historical reminder", () => {
-  const h = harness();
-  const history = [user("task")];
-  const first = h.project(history, "ps", "Old reminder");
-  const second = h.project([...history, user("cleared", 2)], "ps", undefined, { inactiveContent: "No active reminder" });
+  for (const [channel, content] of [["runtime", "Guarded"], ["requirements", "Contract v1"], ["ps", "Reminder"], ["agent-message", "Agent result"]]) h.updates.set(channel, { content });
+  h.start("task");
+  const first = h.messages();
+  assert.equal(h.manager.getEntries().filter((entry) => entry.type === "custom_message").length, 4);
+  h.updates.set("runtime", { content: "Auto" });
+  h.updates.set("requirements", { content: "Contract v2" });
+  h.updates.delete("agent-message");
+  h.manager.appendMessage({ role: "user", content: "tool result", timestamp: 2 });
+  h.finish();
+  const second = h.messages();
   assert.deepEqual(second.slice(0, first.length), first);
-  assert.equal((second.at(-1) as any).content, "No active reminder");
-  assert.equal(h.project(second, "ps", undefined, { inactiveContent: "No active reminder" }), second);
+  assert.deepEqual(second.slice(first.length).map((m: any) => m.content), ["tool result", "Auto", "Contract v2"]);
+  h.finish();
+  assert.deepEqual(h.messages(), second, "unchanged state must not append duplicates");
+  assert.equal(h.manager.getEntries().some((entry) => entry.type === "custom" && entry.customType === STABLE_CONTEXT_ENTRY), false);
 });
 
-test("a branch cannot inherit a directive written after its fork point", () => {
+test("clearing a reminder appends a notice without rewriting the old message", () => {
   const h = harness();
-  const history = [user("task")];
-  const forkPoint = h.manager.appendMessage(history[0]);
-  h.project(history, "runtime", "Auto on abandoned branch");
-  h.manager.branch(forkPoint);
-  const next = h.project(history, "runtime", "Guarded on current branch");
-  assert.deepEqual(next.map((m: any) => m.content), ["task", "Guarded on current branch"]);
+  h.updates.set("ps", { content: "Old reminder" });
+  h.start("task");
+  const first = h.messages();
+  h.updates.set("ps", { inactiveContent: "No active reminder" });
+  h.finish();
+  assert.deepEqual(h.messages().slice(0, first.length), first);
+  assert.equal((h.messages().at(-1) as any).content, "No active reminder");
+  const count = h.messages().length;
+  h.finish();
+  assert.equal(h.messages().length, count);
 });
 
-test("compacted or edited source prefixes do not resurrect old injection records", () => {
+test("branching, reload and new sessions use native history without an extension journal", () => {
   const h = harness();
-  h.project([user("original secret task")], "requirements", "Original contract");
-  const next = h.project([user("compacted summary")], "requirements", "Current contract");
-  assert.deepEqual(next.map((m: any) => m.content), ["compacted summary", "Current contract"]);
+  const fork = h.manager.appendMessage({ role: "user", content: "fork point", timestamp: 1 });
+  h.updates.set("runtime", { content: "Auto on abandoned branch" });
+  h.finish();
+  h.manager.branch(fork);
+  h.updates.set("runtime", { content: "Guarded on current branch" });
+  h.finish();
+  assert.deepEqual(h.messages().map((m: any) => m.content), ["fork point", "Guarded on current branch"]);
+
+  const restored = harness(SessionManager.inMemory("/workspace", undefined, [h.manager.getHeader()!, ...h.manager.getEntries()]));
+  restored.updates.set("runtime", { content: "Guarded on current branch" });
+  const before = restored.messages();
+  restored.finish();
+  assert.deepEqual(restored.messages(), before, "reload must not re-render existing context");
+  restored.manager.newSession();
+  restored.start("new task");
+  assert.deepEqual(restored.messages().map((m: any) => m.content), ["new task", "Guarded on current branch"]);
 });
 
-test("a new session on the same manager does not inherit projection state", () => {
+test("compaction drops old native messages and allows a current snapshot to be appended", () => {
   const h = harness();
-  const history = [user("same text")];
-  h.project(history, "runtime", "Auto in old session");
-  h.manager.newSession();
-  const next = h.project(history, "runtime", "Guarded in new session");
-  assert.deepEqual(next.map((m: any) => m.content), ["same text", "Guarded in new session"]);
+  h.updates.set("requirements", { content: "Current contract" });
+  h.start("original task");
+  h.manager.appendCompaction("Compacted task", null, 100);
+  h.finish();
+  const messages = h.messages();
+  assert.equal(messages.filter((m: any) => m.content === "Current contract").length, 1);
+  assert.equal(messages.some((m: any) => m.content === "original task"), false);
+  assert.equal(h.manager.getEntries().filter((entry) => entry.type === "custom_message").length, 2, "original persisted entry remains in the session tree");
 });
 
-test("the native SDK journal restores the exact projection in a new manager", () => {
+test("legacy projection records are never resurrected or stitched into new history", () => {
   const h = harness();
-  const history = [user("task")];
-  h.manager.appendMessage(history[0]);
-  const first = h.project(history, "runtime", "Guarded");
-  const entries = [h.manager.getHeader()!, ...h.manager.getEntries()];
-  const restored = harness(SessionManager.inMemory("/workspace", undefined, entries));
-  const second = restored.project(history, "runtime", "Guarded");
-  assert.deepEqual(second, first);
-  assert.equal(restored.manager.getEntries().filter((entry) => entry.type === "custom" && entry.customType === STABLE_CONTEXT_ENTRY).length, 1);
+  h.manager.appendCustomEntry(STABLE_CONTEXT_ENTRY, { version: 1, channel: "runtime", content: "Old reconstructed directive", prefixHash: "irrelevant", sourceLength: 0 });
+  h.updates.set("runtime", { content: "Current directive" });
+  h.start("continue");
+  assert.deepEqual(h.messages().map((m: any) => m.content), ["continue", "Current directive"]);
 });
 
-test("repeated reminders append only at new boundaries and notify once", () => {
+test("an intentional repeated reminder appends once per conversation boundary", () => {
   const h = harness();
   let appended = 0;
-  const options = { repeat: true, onAppend: () => appended++ };
-  const history = [user("task")];
-  const first = h.project(history, "ps", "Reminder", options);
-  assert.equal(h.project(first, "ps", "Reminder", options), first);
-  const second = h.project([...history, user("next", 2)], "ps", "Reminder", options);
-  assert.deepEqual(second.slice(0, first.length), first);
+  h.updates.set("ps", { content: "Reminder", repeat: true, onAppend: () => appended++ });
+  h.start("task");
+  const first = h.messages();
+  h.finish();
+  assert.deepEqual(h.messages().slice(0, first.length), first);
   assert.equal(appended, 2);
+  assert.equal(h.messages().filter((m: any) => m.content === "Reminder").length, 2);
 });

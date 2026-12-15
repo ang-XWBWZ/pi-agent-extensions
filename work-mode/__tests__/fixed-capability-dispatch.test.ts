@@ -18,7 +18,7 @@ function harness() {
   const activeWrites: string[][] = [];
   const audit: any[] = [];
   const ctx: any = {
-    cwd: "/workspace", sessionManager: { getEntries: () => [] },
+    cwd: "/workspace", sessionManager: { getEntries: () => [], getSessionId: () => "fixed-test", buildSessionProjection: () => ({ messages: [] }) },
     ui: { notify: () => {}, setStatus: () => {}, select: async () => { throw new Error("Unexpected confirmation"); } },
   };
   const api = (): any => ({
@@ -158,7 +158,7 @@ test("real SDK extension loading shares the session registry across separately l
     fileURLToPath(new URL("../../work-mode.ts", import.meta.url)),
   ], "/tmp", undefined, runtime);
   assert.deepEqual(loaded.errors, []);
-  const ctx: any = { cwd: "/tmp", sessionManager: { getEntries: () => [], getBranch: () => [] }, ui: { notify: () => {}, setStatus: () => {} } };
+  const ctx: any = { cwd: "/tmp", sessionManager: { getEntries: () => [], getBranch: () => [], getSessionId: () => "sdk-test", buildSessionProjection: () => ({ messages: [] }) }, ui: { notify: () => {}, setStatus: () => {} } };
   const emit = async (name: string, event: any) => {
     for (const extension of loaded.extensions) for (const handler of extension.handlers.get(name) ?? []) {
       const result = await handler(event, ctx) as { block?: boolean } | undefined;

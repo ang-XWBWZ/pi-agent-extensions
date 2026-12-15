@@ -16,7 +16,11 @@ import type {
   SimpleStreamOptions,
   Context,
 } from "@earendil-works/pi-ai";
-import { applyCustomProviderContextUsage } from "../../provider-manager/lib/message-utils.js";
+import {
+  applyCustomProviderContextUsage,
+  ensureToolCallId,
+  normalizeMessagesForUpstream,
+} from "../../provider-manager/lib/message-utils.js";
 import { resolveRequestMaxTokens } from "../../provider-manager/lib/request-limits.js";
 import {
   awaitWithAbort,
@@ -65,7 +69,8 @@ function applyAnthropicThinking(
 
 function convertToAnthropicMessages(messages: any[]): any[] {
   const result: any[] = [];
-  for (const msg of messages || []) {
+  const normalizedMessages = normalizeMessagesForUpstream(messages);
+  for (const msg of normalizedMessages) {
     if (!msg || !msg.role) continue;
     if (msg.role === "user") {
       if (typeof msg.content === "string") {
@@ -92,10 +97,10 @@ function convertToAnthropicMessages(messages: any[]): any[] {
       for (const tp of textParts) {
         content.push({ type: "text", text: tp.text });
       }
-      for (const tc of toolUses) {
+      for (const [idx, tc] of toolUses.entries()) {
         content.push({
           type: "tool_use",
-          id: tc.id || `toolu_${Date.now()}`,
+          id: ensureToolCallId(tc, idx),
           name: tc.name || "",
           input: tc.arguments || {},
         });
@@ -263,6 +268,8 @@ export function createAnthropicStream() {
         let textBlock: any = null;
         let thinkingBlock: any = null;
         let activeToolUse: any = null;
+        let sawStopReason = false;
+        let sawHeartbeat = false;
         // 收窄为 done 事件 reason 允许的取值，避免裸 string 流入事件类型。
         let stopReason: "stop" | "length" | "toolUse" | "deferred" = "stop";
 
@@ -284,21 +291,33 @@ export function createAnthropicStream() {
           return thinkingBlock;
         };
 
-        const processSseBlock = (raw: string) => {
+        const processSseBlock = (raw: string): boolean => {
           const trimmed = raw.trim();
-          if (!trimmed) return;
-          const lines = trimmed.split("\n");
+          if (!trimmed) return false;
+          const lines = trimmed.split(/\r?\n/);
+          if (lines.some((line) => line.startsWith(":"))) {
+            sawHeartbeat = true;
+          }
           let eventType = "";
-          let dataStr = "";
+          const dataLines: string[] = [];
           for (const line of lines) {
             if (line.startsWith("event:")) eventType = line.slice(6).trim();
-            else if (line.startsWith("data:")) dataStr = line.slice(5).trim();
+            else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
           }
-          if (!dataStr) return;
+          const dataStr = dataLines.join("\n");
+          if (!dataStr) return false;
           let data: any;
-          try { data = JSON.parse(dataStr); } catch { return; }
+          try { data = JSON.parse(dataStr); } catch { return false; }
 
-          switch (eventType) {
+          if (eventType === "error" || data.type === "error" || (data.error && !eventType)) {
+            const errObj = data.error ?? data;
+            const errMsg = typeof errObj === "string"
+              ? errObj
+              : errObj?.message || JSON.stringify(errObj);
+            throw new Error(`Upstream Anthropic SSE error: ${String(errMsg).slice(0, 500)}`);
+          }
+
+          switch (eventType || data.type) {
             case "message_start":
               if (data.message?.usage) {
                 output.usage.input = data.message.usage.input_tokens || 0;
@@ -349,6 +368,7 @@ export function createAnthropicStream() {
               break;
             case "message_delta":
               if (data.delta?.stop_reason) {
+                sawStopReason = true;
                 const sr = data.delta.stop_reason;
                 if (sr === "tool_use") stopReason = "toolUse";
                 else if (sr === "max_tokens") stopReason = "length";
@@ -359,6 +379,7 @@ export function createAnthropicStream() {
               }
               break;
           }
+          return true;
         };
 
         outer.push({ type: "start", partial: output });
@@ -374,11 +395,11 @@ export function createAnthropicStream() {
           const events = buffer.split(/\r?\n\r?\n/);
           buffer = events.pop() || "";
           let processedSseFrame = false;
+          sawHeartbeat = false;
           for (const raw of events) {
-            processSseBlock(raw);
-            processedSseFrame = true;
+            if (processSseBlock(raw)) processedSseFrame = true;
           }
-          if (processedSseFrame) refreshIdleTimer();
+          if (processedSseFrame || sawHeartbeat) refreshIdleTimer();
         }
 
         if (controller.signal.aborted) throw createRequestAbortError();
@@ -388,6 +409,24 @@ export function createAnthropicStream() {
         if (buffer.trim()) processSseBlock(buffer);
 
         if (timeoutId) clearTimeout(timeoutId);
+
+        if (activeToolUse) {
+          if ((stopReason as string) !== "length") {
+            throw new Error(`Anthropic stream ended with incomplete tool_use (${activeToolUse.name || "tool"})`);
+          }
+          try { activeToolUse.arguments = JSON.parse(activeToolUse._partialJson || "{}"); } catch { activeToolUse.arguments = {}; }
+          delete activeToolUse._partialJson;
+          outer.push({ type: "toolcall_end", contentIndex: getIdx(activeToolUse), toolCall: activeToolUse, partial: output });
+          activeToolUse = null;
+        }
+
+        const hasMeaningfulContent =
+          Boolean(textBlock?.text?.trim()) ||
+          Boolean(thinkingBlock?.thinking?.trim()) ||
+          output.content.some((b: any) => b?.type === "toolCall");
+        if (!hasMeaningfulContent && !sawStopReason) {
+          throw new Error("Anthropic-compatible stream ended without stop_reason or meaningful content");
+        }
 
         if (thinkingBlock) {
           outer.push({ type: "thinking_end", contentIndex: getIdx(thinkingBlock), content: thinkingBlock.thinking, partial: output });

@@ -45,7 +45,7 @@ class ContextPanel implements Component {
     this.box.addChild(this.text);
   }
 
-  render(width: number): string[] {
+  render(width: number): readonly string[] {
     return this.box.render(Math.max(width, 40));
   }
 

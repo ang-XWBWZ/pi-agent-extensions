@@ -25,8 +25,9 @@ import {
   registerFrontendProcessor,
 } from "./lib/agent-bus.js";
 import { getSessionRuntime } from "./lib/session-runtime.js";
-import { projectStableContext } from "./lib/stable-context.js";
+import { registerContextAppender } from "./lib/stable-context.js";
 import { setupWidget } from "./parallel-agent/lib/widget.js";
+import { setParentUiBridge } from "./parallel-agent/lib/rpc-subprocess.js";
 import { registerSpawnAgent } from "./parallel-agent/tools/spawn-agent.js";
 import { registerCheckResults } from "./parallel-agent/tools/check-results.js";
 import { registerSendMessage } from "./parallel-agent/tools/send-message.js";
@@ -82,9 +83,9 @@ export default function (pi: ExtensionAPI) {
 4. Completed results are auto-injected; avoid polling in a busy loop when wait=false is sufficient.
 5. Use read_agent_output only when summary evidence is missing; never dump full archives into context.`,
   });
-  // SDK 子 Agent 没有交互式 UI。若仍注册这个全局 widget，它们会驱动
-  // 父会话的 TUI 重绘，并在销毁时清掉父会话的 TUI 引用。
+  // 子进程不注册父 TUI 的 sub-agents widget，也无需父 UI 桥。
   const suppressSubAgentWidget =
+    process.env.PI_SUBAGENT === "1" ||
     (globalThis as Record<string, unknown>)
       .__pi_parallel_agent_suppress_widget === true;
 
@@ -120,16 +121,28 @@ export default function (pi: ExtensionAPI) {
     PENDING_BY_OWNER_KEY
   ] as Map<string, PendingAgentMsg[]>;
 
+  if (!suppressSubAgentWidget) {
+    pi.on("session_start", (_event, ctx) => {
+      const ownerId = getSessionRuntime(
+        (ctx as unknown as { sessionManager?: object })?.sessionManager,
+      )?.sessionId;
+      setParentUiBridge(ownerId, ctx.ui);
+    });
+  }
+
   // C08：父会话关闭时只记录 owner 不可用，不隐式终止任务。
   pi.on("session_shutdown", (_event, ctx) => {
     const runtime = getSessionRuntime(
       (ctx as unknown as { sessionManager?: object })?.sessionManager,
     );
+    if (!suppressSubAgentWidget) {
+      setParentUiBridge(runtime?.sessionId, undefined);
+    }
     if (runtime) markOwnerUnavailable(runtime.sessionId);
   });
 
-  // ---- context 事件注入待收消息 + steer 消息 ----
-  pi.on("context", (event, ctx) => {
+  // Deliver each new batch as a native message at a safe conversation boundary.
+  registerContextAppender(pi, "agent-message", (ctx) => {
     const steerQ = (globalThis as Record<string, unknown>)[STEER_KEY] as string[];
     const hasSteer = steerQ && steerQ.length > 0;
     // 只消费自己 owner 的桶；兼容无 owner 的历史消息。
@@ -141,10 +154,7 @@ export default function (pi: ExtensionAPI) {
     const legacyMsgs = ownerKey === "default" ? [] : pendingByOwner.get("default") ?? [];
     const pendingMsgs = [...ownedMsgs, ...legacyMsgs];
     const hasMsgs = pendingMsgs.length > 0;
-    if (!hasSteer && !hasMsgs) {
-      const messages = projectStableContext(pi, ctx, event.messages, "agent-message");
-      return messages === event.messages ? undefined : { messages };
-    }
+    if (!hasSteer && !hasMsgs) return;
     const parts: string[] = [];
     if (hasSteer) {
       const batch = steerQ.splice(0);
@@ -167,8 +177,7 @@ export default function (pi: ExtensionAPI) {
         parts.push(`[agent-message]\n${uniqueLines.join("\n")}`);
       }
     }
-    return { messages: projectStableContext(pi, ctx, event.messages, "agent-message",
-      parts.length > 0 ? parts.join("\n") : undefined, { repeat: true }) };
+    return { content: parts.length > 0 ? parts.join("\n") : undefined, repeat: true };
   });
 
   // ---- 子 Agent 状态面板 Widget ----

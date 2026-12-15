@@ -2,7 +2,7 @@
  * helpers.ts — 通用工具函数（无 pi 依赖）
  */
 
-import { visibleWidth } from "@earendil-works/pi-tui";
+import { truncateToWidth as piTruncateToWidth } from "@earendil-works/pi-tui";
 import { readFile, access } from "node:fs/promises";
 import { resolve } from "node:path";
 
@@ -10,12 +10,7 @@ import { resolve } from "node:path";
 
 export function truncateToWidth(text: string, maxWidth: number): string {
   if (maxWidth <= 0) return "";
-  if (visibleWidth(text) <= maxWidth) return text;
-  let result = text;
-  while (result.length > 0 && visibleWidth(result) > maxWidth) {
-    result = result.slice(0, -1);
-  }
-  return result;
+  return piTruncateToWidth(text, maxWidth, "");
 }
 
 // ---- 上下文加载 ----

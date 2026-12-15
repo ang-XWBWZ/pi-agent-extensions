@@ -175,14 +175,36 @@ export function withSessionBootstrapScope<T>(
   return runWithSessionRuntime(ensureSessionRuntime(sessionManager), fn);
 }
 
-/** 取得（必要时创建）显式会话的 runtime，缺失时使用 guarded 默认。 */
+function createSubagentContextFromEnv(): SessionRuntime {
+  const ctx = createDefaultContext();
+  const runtime = createRuntime(ctx);
+  runtime.isSubAgent = true;
+  const parentSessionId = process.env.PI_PARENT_SESSION_ID?.trim();
+  if (parentSessionId) runtime.parentSessionId = parentSessionId;
+  const jobId = process.env.PI_SUBAGENT_JOB_ID?.trim();
+  if (jobId) runtime.jobId = jobId;
+  const taskId = process.env.PI_SUBAGENT_TASK_ID?.trim();
+  if (taskId) runtime.taskId = taskId;
+  const rawAllowed = process.env.PI_ALLOWED_TOOLS?.trim();
+  if (rawAllowed) {
+    const tools = rawAllowed
+      .split(",")
+      .map((item) => item.trim())
+      .filter(Boolean);
+    if (tools.length > 0) runtime.allowedTools = new Set(tools);
+  }
+  return runtime;
+}
+
+/** 取得（必要时创建）显式会话的 runtime，缺失时使用 guarded 默认（子进程模式从 env 继承隔离边界）。 */
 export function ensureSessionRuntime(sessionManager: object): SessionRuntime {
   const existing = getSessionRuntime(sessionManager);
   if (existing) return existing;
-  return registerSessionRuntime(
-    sessionManager,
-    createRuntime(createFallbackContext()),
-  );
+  const runtime =
+    process.env.PI_SUBAGENT === "1"
+      ? createSubagentContextFromEnv()
+      : createRuntime(createFallbackContext());
+  return registerSessionRuntime(sessionManager, runtime);
 }
 
 /** 用给定上下文绑定/覆盖显式会话的 runtime（子会话派发时继承父上下文）。 */

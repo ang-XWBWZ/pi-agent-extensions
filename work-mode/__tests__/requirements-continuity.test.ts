@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { SessionManager, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
   buildContinuityAnchor,
   buildRequirementsCheckpoint,
@@ -138,10 +138,11 @@ test("the hook records a checkpoint only after a successful Pi compaction and ne
   setupRequirementsContinuity(pi);
   const before = handlers.get("session_before_compact")?.[0];
   const after = handlers.get("session_compact")?.[0];
-  const context = handlers.get("context")?.[0];
+  const start = handlers.get("before_agent_start")?.[0];
   assert.ok(before);
   assert.ok(after);
-  assert.ok(context);
+  assert.ok(start);
+  assert.equal(handlers.has("context"), false);
 
   const result = before(
     { branchEntries: fixtureEntries(), preparation: { messagesToSummarize: [] } },
@@ -154,29 +155,19 @@ test("the hook records a checkpoint only after a successful Pi compaction and ne
   assert.equal(appended.length, 1);
   assert.equal(appended[0]?.type, REQUIREMENTS_CHECKPOINT_ENTRY);
 
-  const sameSession = { getBranch: () => fixtureEntries() };
-  const injected = context(
-    {
-      messages: [
-        { role: "user", content: "继续实现" },
-        { role: "user", content: `${REQUIREMENTS_CONTINUITY_MARKER}\nold anchor` },
-      ],
-    },
-    { sessionManager: sameSession },
-  ) as { messages?: Array<{ role: string; content: unknown }> } | undefined;
-  assert.ok(injected?.messages);
-  const anchors = injected.messages.filter(
-    (message) => typeof message.content === "string" && message.content.startsWith(REQUIREMENTS_CONTINUITY_MARKER),
-  );
-  assert.equal(anchors.length, 2, "already-sent anchors must remain in place");
-  assert.match(String(anchors[0]?.content), /old anchor/);
-  assert.match(String(anchors[1]?.content), /已接受的需求契约/);
-
-  const secondPass = context(
-    { messages: injected.messages },
-    { sessionManager: sameSession },
-  );
-  assert.equal(secondPass, undefined, "unchanged continuity anchors should be cache-stable");
+  const manager = SessionManager.inMemory("/workspace");
+  manager.appendCustomEntry("work-contract-state", contract());
+  manager.appendCustomEntry("work-plan-state", activePlan());
+  manager.appendMessage({ role: "user", content: `${REQUIREMENTS_CONTINUITY_MARKER}\nold anchor`, timestamp: 0 });
+  const previous = manager.buildSessionProjection().messages;
+  const injected = start({ prompt: "继续实现" }, { sessionManager: manager }) as any;
+  assert.ok(injected?.message);
+  assert.match(injected.message.content, /已接受的需求契约/);
+  const { customType, content, display, details } = injected.message;
+  manager.appendCustomMessageEntry(customType, content, display, details);
+  assert.deepEqual(manager.buildSessionProjection().messages.slice(0, previous.length), previous);
+  assert.equal(start({ prompt: "继续" }, { sessionManager: manager }), undefined,
+    "an unchanged persisted anchor must not be appended again");
 });
 
 test("a session without a contract or plan does not create an anchor", () => {

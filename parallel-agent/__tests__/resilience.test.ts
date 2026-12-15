@@ -276,10 +276,10 @@ test("child task protocol is registered and timeout checkpoints precede abort", 
   assert.match(spawnTool, /TOOL_SAFETY_NET[\s\S]*read_agent_output/);
   assert.match(runner, /FINAL_CONCLUSION_MAX_CHARS/);
   assert.match(runner, /每次阶段提交使用 conclusion/);
-  assert.match(runner, /errorCode === "timeout"[\s\S]*saveAgentState[\s\S]*session\.abort/);
+  assert.match(runner, /errorCode === "timeout"[\s\S]*saveAgentState[\s\S]*disposable\.abort/);
 });
 
-test("sub-agent sessions do not poll or own the parent TUI widget", () => {
+test("sub-agent sessions run in isolated RPC subprocesses and do not own the parent TUI widget", () => {
   const entry = readFileSync(join(parallelAgentRoot, "..", "parallel-agent.ts"), "utf8");
   const runner = readFileSync(
     join(parallelAgentRoot, "lib", "agent-runner.ts"),
@@ -287,9 +287,10 @@ test("sub-agent sessions do not poll or own the parent TUI widget", () => {
   );
   const widget = readFileSync(join(parallelAgentRoot, "lib", "widget.ts"), "utf8");
 
-  assert.match(runner, /__pi_parallel_agent_suppress_widget = true/);
-  assert.match(runner, /delete \(globalThis as Record<string, unknown>\)\s*\.__pi_parallel_agent_suppress_widget/);
-  assert.match(entry, /suppressSubAgentWidget[\s\S]*__pi_parallel_agent_suppress_widget/);
+  assert.match(runner, /PI_SUBAGENT:\s*"1"/);
+  assert.match(runner, /new RpcSubprocessClient/);
+  assert.match(runner, /type === "agent_settled"/);
+  assert.match(entry, /process\.env\.PI_SUBAGENT === "1"/);
   assert.match(entry, /if \(!suppressSubAgentWidget\) setupWidget\(pi\)/);
   assert.doesNotMatch(widget, /setInterval\s*\(/);
   assert.match(widget, /scheduleWidgetExpiry\(\)/);
@@ -302,10 +303,9 @@ test("sub-agent sessions do not poll or own the parent TUI widget", () => {
 
 test("GitHub distribution keeps the same resilience contract", (t) => {
   const distCandidates = [
-    join(workspaceRoot, "github特供版", "github-dist"),
     resolve(workspaceRoot, "..", "pi-agent-extensions-github"),
   ];
-  const distRoot = distCandidates.find((d) => existsSync(d));
+  const distRoot = distCandidates.find((d) => existsSync(join(d, "parallel-agent.ts")));
   if (!distRoot) {
     t.skip("GitHub distribution directory not found");
     return;
@@ -325,16 +325,17 @@ test("GitHub distribution keeps the same resilience contract", (t) => {
   assert.match(bus, /TASK_PANEL_UPDATED/);
   assert.match(bus, /safeStorageName/);
   assert.match(updateTool, /name:\s*"update_agent_task"/);
-  assert.match(runner, /errorCode === "timeout"[\s\S]*saveAgentState[\s\S]*session\.abort/);
-  assert.match(runner, /__pi_default_phase|__pi_default_mode/);
+  assert.match(runner, /errorCode === "timeout"[\s\S]*saveAgentState[\s\S]*disposable\.abort/);
+  assert.match(runner, /PI_SUBAGENT:\s*"1"/);
+  assert.match(runner, /new RpcSubprocessClient/);
+  assert.match(runner, /type === "agent_settled"/);
 });
 
 test("GitHub distribution keeps the event-driven sub-agent widget contract", (t) => {
   const distCandidates = [
-    join(workspaceRoot, "github特供版", "github-dist"),
     resolve(workspaceRoot, "..", "pi-agent-extensions-github"),
   ];
-  const distRoot = distCandidates.find((d) => existsSync(d));
+  const distRoot = distCandidates.find((d) => existsSync(join(d, "parallel-agent.ts")));
   if (!distRoot) {
     t.skip("GitHub distribution directory not found");
     return;
@@ -349,7 +350,8 @@ test("GitHub distribution keeps the event-driven sub-agent widget contract", (t)
     "utf8",
   );
 
-  assert.match(runner, /__pi_parallel_agent_suppress_widget = true/);
+  assert.match(runner, /PI_SUBAGENT:\s*"1"/);
+  assert.match(entry, /process\.env\.PI_SUBAGENT === "1"/);
   assert.match(entry, /if \(!suppressSubAgentWidget\) setupWidget\(pi\)/);
   assert.doesNotMatch(widget, /setInterval\s*\(/);
   assert.match(widget, /scheduleWidgetExpiry\(\)/);
@@ -392,3 +394,4 @@ test("sub-agent timeout defaults to 10 minutes and warns at half deadline", asyn
   const { DEFAULT_SUBAGENT_TIMEOUT_SECONDS } = await import("../tools/spawn-agent.ts");
   assert.equal(DEFAULT_SUBAGENT_TIMEOUT_SECONDS, 600);
 });
+

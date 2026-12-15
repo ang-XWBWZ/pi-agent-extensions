@@ -33,7 +33,6 @@ import {
   writePrivateFile,
   appendPrivateFile,
 } from "./secure-fs.js";
-import type { AgentSession } from "@earendil-works/pi-coding-agent";
 import type { AgentMessage as SessionMessage } from "@earendil-works/pi-agent-core";
 import type {
   ConversationPhase,
@@ -433,12 +432,20 @@ export interface ToolCallRecord {
   error?: string;
 }
 
+export interface AgentSessionHandle {
+  readonly state: { readonly messages: SessionMessage[] };
+  abort(): Promise<void>;
+  steer(message: string): Promise<unknown>;
+  sendUserMessage(message: string): Promise<unknown>;
+  dispose(): void | Promise<void>;
+}
+
 /** 运行中的子 Agent 实例 */
 export interface AgentInstance {
   jobId: string;
   taskId: string;
   name: string;
-  session: AgentSession;
+  session: AgentSessionHandle;
   /** 传统状态（兼容旧代码、控制动作） */
   status: "running" | "paused" | "waiting_input";
   /** 精细行为状态（新增，供面板和查询用） */
@@ -575,6 +582,10 @@ function agentDataDir(): string {
   if (override) return override;
   const home = process.env.HOME || process.env.USERPROFILE || ".";
   return join(home, ".pi", "agent");
+}
+
+export function getAgentDataDir(): string {
+  return agentDataDir();
 }
 
 function saveDir(): string {
@@ -1108,11 +1119,64 @@ function createAgentTaskPanel(jobId: string, task: SubTask): AgentTaskPanel {
   return panel;
 }
 
+function readPanelFromDisk(
+  jobId: string,
+  taskId: string,
+): AgentTaskPanel | undefined {
+  try {
+    const file = join(
+      taskPanelDir(),
+      safeStorageName(jobId),
+      `${safeStorageName(taskId)}.json`,
+    );
+    if (!existsSync(file)) return undefined;
+    const panel = JSON.parse(readFileSync(file, "utf-8")) as AgentTaskPanel;
+    if (!panel || !panel.jobId || !panel.taskId) return undefined;
+    ensureStageReports(panel);
+    return panel;
+  } catch {
+    return undefined;
+  }
+}
+
+/** 从磁盘同步子进程更新的任务面板；若磁盘修订更高则刷新内存并触发面板事件。 */
+export function syncAgentTaskPanelFromDisk(
+  jobId: string,
+  taskId: string,
+): AgentTaskPanel | undefined {
+  const disk = readPanelFromDisk(jobId, taskId);
+  if (!disk) return getAgentTaskPanel(jobId, taskId);
+  const key = instanceKey(jobId, taskId);
+  const current = state.taskPanels.get(key);
+  if (
+    !current ||
+    disk.revision > current.revision ||
+    disk.updatedAt > current.updatedAt
+  ) {
+    state.taskPanels.set(key, disk);
+    emitSafely(Events.TASK_PANEL_UPDATED, {
+      jobId: disk.jobId,
+      taskId: disk.taskId,
+      panel: disk,
+    });
+    return disk;
+  }
+  return current;
+}
+
 export function getAgentTaskPanel(
   jobId: string,
   taskId: string,
 ): AgentTaskPanel | undefined {
-  const panel = state.taskPanels.get(instanceKey(jobId, taskId));
+  const key = instanceKey(jobId, taskId);
+  let panel = state.taskPanels.get(key);
+  if (process.env.PI_SUBAGENT === "1") {
+    const disk = readPanelFromDisk(jobId, taskId);
+    if (disk && (!panel || disk.revision > panel.revision || disk.updatedAt > panel.updatedAt)) {
+      state.taskPanels.set(key, disk);
+      panel = disk;
+    }
+  }
   if (panel) ensureStageReports(panel);
   return panel;
 }
@@ -1226,6 +1290,8 @@ export function updateAgentTaskPanel(
  * 避免把没有对应会话的记录误报为仍在运行。
  */
 function hydratePersistedTaskPanels(): void {
+  // 子进程只负责自身任务，绝不能把父进程正在运行的面板误标为 interrupted。
+  if (process.env.PI_SUBAGENT === "1") return;
   if (state.taskPanels.size > 0) return;
   const root = taskPanelDir();
   if (!existsSync(root)) return;
@@ -2010,6 +2076,84 @@ export function deliverAgentMessage(
   return { msgId, status: rejected > 0 ? "queue_full" : "not_found", target: to };
 }
 
+export interface SubagentIpcMessage {
+  msgId: string;
+  from: string;
+  to: string;
+  type: BusAgentMessage["type"];
+  payload: string;
+  jobId?: string;
+  ownerSessionId?: string;
+  timestamp: number;
+}
+
+function ipcInboxPath(jobId: string): string {
+  const dir = join(agentDataDir(), "sub-agent-ipc");
+  ensurePrivateDir(dir);
+  return join(dir, `${safeStorageName(jobId)}.jsonl`);
+}
+
+/** 子进程通过轻量 JSONL 文件将消息投递到主进程总线，无需共享内存。 */
+export function appendSubagentIpcMessage(
+  jobId: string,
+  msg: Omit<SubagentIpcMessage, "msgId" | "timestamp"> & { msgId?: string },
+): SubagentIpcMessage {
+  const record: SubagentIpcMessage = {
+    msgId: msg.msgId ?? randomUUID(),
+    from: msg.from,
+    to: msg.to,
+    type: msg.type,
+    payload: msg.payload,
+    jobId: msg.jobId ?? jobId,
+    ownerSessionId: msg.ownerSessionId,
+    timestamp: Date.now(),
+  };
+  appendPrivateFile(ipcInboxPath(jobId), `${JSON.stringify(record)}\n`);
+  return record;
+}
+
+/** 主进程原子认领并清空该 Job 的子进程 IPC 收件箱，再转发给 deliverAgentMessage。 */
+export function drainSubagentIpcMessages(jobId: string): AgentMessageDelivery[] {
+  const inbox = ipcInboxPath(jobId);
+  if (!existsSync(inbox)) return [];
+  const processing = `${inbox}.${process.pid}.${randomUUID().slice(0, 8)}.drain`;
+  try {
+    renameSync(inbox, processing);
+  } catch {
+    return [];
+  }
+  const deliveries: AgentMessageDelivery[] = [];
+  try {
+    const raw = readFileSync(processing, "utf-8");
+    for (const line of raw.split("\n")) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        const msg = JSON.parse(trimmed) as SubagentIpcMessage;
+        if (!msg.from || !msg.to || typeof msg.payload !== "string") continue;
+        deliveries.push(
+          deliverAgentMessage(msg.from, msg.to, msg.type ?? "info", msg.payload, {
+            jobId: msg.jobId ?? jobId,
+            ownerSessionId: msg.ownerSessionId,
+            msgId: msg.msgId,
+          }),
+        );
+      } catch {
+        // 忽略单行损坏记录
+      }
+    }
+  } catch {
+    // ignore read failure
+  } finally {
+    try {
+      unlinkSync(processing);
+    } catch {
+      // ignore cleanup failure
+    }
+  }
+  return deliveries;
+}
+
 export function onMessage(
   target: string,
   handler: (msg: BusAgentMessage) => void | Promise<void>,
@@ -2173,7 +2317,11 @@ export function cleanupJobs(
   // 清理僵尸实例（关联 job 已不存在的），并注销其消息接收器。
   for (const [key, inst] of state.instances) {
     if (!state.jobs.has(inst.jobId)) {
-      try { inst.session.dispose(); } catch (e) { console.warn("[agent-bus] cleanupJobs dispose 失败:", e); }
+      try {
+        void Promise.resolve(inst.session.dispose()).catch((e) => {
+          console.warn("[agent-bus] cleanupJobs dispose 失败:", e);
+        });
+      } catch (e) { console.warn("[agent-bus] cleanupJobs dispose 失败:", e); }
       state.instances.delete(key);
       unregisterMessageReceiver(inst.jobId, inst.taskId);
     }

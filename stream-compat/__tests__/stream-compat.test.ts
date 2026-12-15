@@ -244,3 +244,97 @@ test("registerCustomProvider in auto mode automatically protects models with sup
   // 验证：原生 OpenAI 端点走 openai-completions API 模式（内置主轨）
   assert.equal(registeredProvider.api, "openai-completions");
 });
+
+test("tolerant-stream surfaces SSE error frames directly and maps thinking-only length truncation to stopReason length", async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    // 1. SSE error frame
+    globalThis.fetch = (async () =>
+      createStreamResponse([
+        'data: {"error":{"message":"upstream rate limit"}}\n\n',
+      ])) as typeof fetch;
+
+    const streamFn = createOpenAITolerantStream();
+    const model: any = {
+      id: "relay-model",
+      provider: "relay",
+      api: "relay-openai-tolerant",
+      baseUrl: "https://relay.invalid/v1",
+      reasoning: true,
+    };
+    const errRes = await streamFn(model, {
+      messages: [{ role: "user", content: "hi", timestamp: 0 }],
+    } as any, { apiKey: "k" }).result();
+    assert.equal(errRes.stopReason, "error");
+    assert.match(errRes.errorMessage ?? "", /upstream rate limit/);
+
+    // 2. Thinking-only length truncation should NOT fire a duplicate fallback request
+    let fetchCount = 0;
+    globalThis.fetch = (async () => {
+      fetchCount++;
+      return createStreamResponse([
+        'data: {"choices":[{"delta":{"reasoning_content":"deep thought"}}]}\n\n',
+        'data: {"choices":[{"delta":{},"finish_reason":"length"}]}\n\n',
+        "data: [DONE]\n\n",
+      ]);
+    }) as typeof fetch;
+
+    const lenRes = await streamFn(model, {
+      messages: [{ role: "user", content: "hi", timestamp: 0 }],
+    } as any, { apiKey: "k" }).result();
+    assert.equal(fetchCount, 1);
+    assert.equal(lenRes.stopReason, "length");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("anthropic-stream handles multiline CRLF data frames, surfaces SSE errors, and rejects empty EOF", async () => {
+  const originalFetch = globalThis.fetch;
+  const streamFn = createAnthropicStream();
+  const model: any = {
+    id: "claude-relay",
+    provider: "anthropic-relay",
+    api: "anthropic-relay-custom",
+    baseUrl: "https://relay.invalid",
+    reasoning: true,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+  };
+
+  try {
+    // 1. CRLF + multi-line data: frame
+    globalThis.fetch = (async () =>
+      createStreamResponse([
+        'event: content_block_start\r\ndata: {"type":"content_block_start",\r\ndata: "content_block":{"type":"text"}}\r\n\r\n',
+        'event: content_block_delta\r\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"ok"}}\r\n\r\n',
+        'event: message_delta\r\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}\r\n\r\n',
+      ])) as typeof fetch;
+    const okRes = await streamFn(model, {
+      messages: [{ role: "user", content: "hi", timestamp: 0 }],
+    } as any, { apiKey: "k" }).result();
+    assert.equal(okRes.stopReason, "stop");
+    assert.equal((okRes.content[0] as any)?.text, "ok");
+
+    // 2. SSE error event
+    globalThis.fetch = (async () =>
+      createStreamResponse([
+        'event: error\ndata: {"type":"error","error":{"message":"overloaded_error"}}\n\n',
+      ])) as typeof fetch;
+    const errRes = await streamFn(model, {
+      messages: [{ role: "user", content: "hi", timestamp: 0 }],
+    } as any, { apiKey: "k" }).result();
+    assert.equal(errRes.stopReason, "error");
+    assert.match(errRes.errorMessage ?? "", /overloaded_error/);
+
+    // 3. Empty EOF without stop_reason
+    globalThis.fetch = (async () => createStreamResponse([])) as typeof fetch;
+    const emptyRes = await streamFn(model, {
+      messages: [{ role: "user", content: "hi", timestamp: 0 }],
+    } as any, { apiKey: "k" }).result();
+    assert.equal(emptyRes.stopReason, "error");
+    assert.match(emptyRes.errorMessage ?? "", /without stop_reason/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+

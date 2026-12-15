@@ -344,6 +344,11 @@ export function setupPermissionGuard(
     const blocked = Boolean(result?.block);
     if (routed && !blocked) approveCapabilityCall(ctx, event.toolCallId, routed);
 
+    const parentToolCallId =
+      typeof (outerEvent as { parentToolCallId?: unknown }).parentToolCallId === "string"
+        ? (outerEvent as { parentToolCallId?: string }).parentToolCallId
+        : undefined;
+
     if (
       decision.effect !== "read" ||
       blocked ||
@@ -366,6 +371,7 @@ export function setupPermissionGuard(
         autonomy: executionContext.autonomy,
         autoAll: executionContext.approval.autoAll,
         toolName: event.toolName,
+        ...(parentToolCallId ? { parentToolCallId } : {}),
         effect: decision.effect,
         target: decision.target
           ? redactAuditText(decision.target)

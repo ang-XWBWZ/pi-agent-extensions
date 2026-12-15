@@ -142,9 +142,9 @@ test("AUTO_FLASH uses the runtime provider stream for custom providers", async (
       streamCalled = true;
       assert.equal(receivedModel, model);
       assert.equal(readReviewContext(context).systemPrompt.includes("安全审批器"), true);
-      assert.equal((options as { maxTokens: number }).maxTokens, 1024);
+      assert.equal((options as { maxTokens: number }).maxTokens, 4096);
       assert.equal((options as { reasoning: string }).reasoning, "low");
-      assert.equal((options as { timeoutMs: number }).timeoutMs, 15_000);
+      assert.equal((options as { timeoutMs: number }).timeoutMs, 25_000);
       assert.equal((options as { cacheRetention: string }).cacheRetention, "long");
       assert.equal((options as { sessionId: string }).sessionId, "auto-flash:test-session");
       assert.equal((options as { apiKey: string }).apiKey, "test-key");
@@ -959,3 +959,69 @@ test("fallback confirm denial maps explicit rejection to terminate: true and tim
   const timeoutDenial = { action: "deny" as const, timeout: true, reason: "超时拒绝" };
   assert.equal(timeoutDenial.timeout !== true, false);
 });
+
+test("AUTO_FLASH defaults to 4096 maxTokens and retries without reasoning cap on length truncation", async () => {
+  const {
+    DEFAULT_AUTO_FLASH_MAX_TOKENS,
+    reviewWithAutoFlash,
+    clearReviewCache,
+  } = await import("../auto-flash.js");
+  assert.ok(DEFAULT_AUTO_FLASH_MAX_TOKENS >= 4096);
+  clearReviewCache();
+
+  const calls: Array<{ reasoning?: unknown; maxTokens?: number }> = [];
+  const settings = await import("../../lib/settings-io.js");
+  const prevModel = settings.getSettingsSection("autoFlashModel", undefined);
+  settings.updateSettings((s) => {
+    s.autoFlashModel = { provider: "mock", model: "reasoner" };
+    return s;
+  });
+
+  try {
+    const fakeCtx: any = {
+      cwd: "/workspace",
+      modelRegistry: {
+        find: () => ({ provider: "mock", id: "reasoner" }),
+        getProvider: () => ({
+          streamSimple: (_m: any, _ctx: any, opts: any) => {
+            calls.push({ reasoning: opts.reasoning, maxTokens: opts.maxTokens });
+            return {
+              result: async () =>
+                calls.length === 1
+                  ? {
+                      stopReason: "length",
+                      content: [{ type: "text", text: "{\"allow\":" }],
+                    }
+                  : {
+                      stopReason: "stop",
+                      content: [{ type: "text", text: "{\"allow\":true,\"reason\":\"重试后输出完整\"}" }],
+                    },
+            };
+          },
+        }),
+        getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }),
+      },
+    };
+
+    const res = await reviewWithAutoFlash(fakeCtx, {
+      command: "npm run build",
+      toolName: "bash",
+      cwd: "/workspace",
+      effect: "workspace_write",
+    });
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].reasoning, "low");
+    assert.equal(calls[1].reasoning, undefined);
+    assert.ok((calls[1].maxTokens ?? 0) >= 8192);
+    assert.equal(res.allow, true);
+    assert.match(res.reason, /重试后输出完整/);
+  } finally {
+    settings.updateSettings((s) => {
+      if (prevModel === undefined) delete s.autoFlashModel;
+      else s.autoFlashModel = prevModel;
+      return s;
+    });
+    clearReviewCache();
+  }
+});
+

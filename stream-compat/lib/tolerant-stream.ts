@@ -406,12 +406,16 @@ export function createOpenAITolerantStream() {
         };
 
         let processedSseFrame = false;
+        let sawSseHeartbeat = false;
         const processSseFrame = (raw: string) => {
           const trimmed = raw.trim();
           if (!trimmed) return;
 
-          const dataLines = trimmed
-            .split(/\r?\n/)
+          const rawLines = trimmed.split(/\r?\n/);
+          if (rawLines.some((line) => line.startsWith(":"))) {
+            sawSseHeartbeat = true;
+          }
+          const dataLines = rawLines
             .filter((line) => line.startsWith("data:"))
             .map((line) => line.slice(5).trim());
           if (dataLines.length === 0) return;
@@ -424,6 +428,14 @@ export function createOpenAITolerantStream() {
 
           let data: any;
           try { data = JSON.parse(payload); } catch { return; }
+
+          if (data?.error && !data.choices?.length) {
+            const errObj = data.error;
+            const errMsg = typeof errObj === "string"
+              ? errObj
+              : errObj?.message || JSON.stringify(errObj);
+            throw new Error(`Upstream SSE error: ${String(errMsg).slice(0, 500)}`);
+          }
 
           if (data.usage) {
             output.usage = parseOpenAIUsage(data.usage, model);
@@ -502,6 +514,7 @@ export function createOpenAITolerantStream() {
           buffer = events.pop() || "";
 
           processedSseFrame = false;
+          sawSseHeartbeat = false;
           let reachedTerminalFrame = false;
           for (const raw of events) {
             processSseFrame(raw);
@@ -510,7 +523,7 @@ export function createOpenAITolerantStream() {
               break;
             }
           }
-          if (processedSseFrame) {
+          if (processedSseFrame || sawSseHeartbeat) {
             refreshIdleTimer();
           }
           if (hasFinishReason && (sawUsage || reqBody.stream_options?.include_usage !== true)) {
@@ -554,8 +567,14 @@ export function createOpenAITolerantStream() {
 
         let streamState = inspectStreamState();
 
-        // 仅在真实出现未闭合工具参数、或完全无内容时，才做非流式补齐
-        if (streamState.hasIncompleteToolCalls || (!streamState.hasTextOrThinking && streamState.completeToolCalls.length === 0) || streamState.onlyThinkingNoAnswer) {
+        // 仅在尚未产出任何有效内容且未显式命中 length 截断时，才执行非流式兜底；
+        // 已有部分流式文本/思考时不再二次请求追加，避免内容重复拼接。
+        const isLengthStop = finishReason === "length" || finishReason === "max_tokens";
+        if (
+          !isLengthStop &&
+          !streamState.hasTextOrThinking &&
+          toolCallBlocks.length === 0
+        ) {
           const fallbackFinishReason = await emitNonStreamingFallback();
           if (fallbackFinishReason) {
             finishReason = fallbackFinishReason;
@@ -581,15 +600,15 @@ export function createOpenAITolerantStream() {
           }
         }
 
-        if (streamState.hasIncompleteToolCalls) {
+        if (streamState.hasIncompleteToolCalls && !isLengthStop) {
           throw new Error("OpenAI-compatible stream ended with incomplete tool_calls");
         }
 
-        if (!streamState.hasTextOrThinking && streamState.completeToolCalls.length === 0) {
+        if (!streamState.hasTextOrThinking && streamState.completeToolCalls.length === 0 && !isLengthStop) {
           throw new Error("OpenAI-compatible stream ended without meaningful content");
         }
 
-        if (streamState.onlyThinkingNoAnswer) {
+        if (streamState.onlyThinkingNoAnswer && !isLengthStop) {
           throw new Error("OpenAI-compatible stream ended after reasoning without final answer content");
         }
 
@@ -608,8 +627,8 @@ export function createOpenAITolerantStream() {
 
         // 收窄为 done 事件 reason 允许的取值，避免裸 string 流入事件类型。
         let mapped: "stop" | "length" | "toolUse" | "deferred" = "stop";
-        if (finishReason === "length") mapped = "length";
-        else if (finishReason === "tool_calls") mapped = "toolUse";
+        if (finishReason === "length" || finishReason === "max_tokens") mapped = "length";
+        else if (finishReason === "tool_calls" || finishReason === "function_call") mapped = "toolUse";
         else if (finishReason === "end" || finishReason === "stop") mapped = "stop";
 
         output.usage = applyCustomProviderContextUsage(

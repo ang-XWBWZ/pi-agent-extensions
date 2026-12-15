@@ -22,18 +22,25 @@ import { getExecutionContext, setExecutionContext, withSessionScope } from "./li
 // ============================================================
 
 export default function (pi: ExtensionAPI) {
-  registerAutoFlashCommand(pi);
   pi.on("session_start", (event, ctx) => {
     if (event.reason === "startup") ensureAutoFlashSystemContext(ctx.cwd);
   });
 
   // ---- Shared state ----
   const initialExecutionContext = getExecutionContext();
-  const isSubAgent = !!((globalThis as Record<string, unknown>).__pi_is_sub_agent);
+  const isSubAgent =
+    process.env.PI_SUBAGENT === "1" ||
+    Boolean((globalThis as Record<string, unknown>).__pi_is_sub_agent);
+  const envPhase = process.env.PI_PHASE;
+  const validEnvPhase: ConversationPhase | undefined =
+    envPhase === "chat" || envPhase === "plan" || envPhase === "work"
+      ? envPhase
+      : undefined;
   const phase: ConversationPhase =
     isSubAgent
       ? ((globalThis as Record<string, unknown>)
           .__pi_default_phase as ConversationPhase) ||
+        validEnvPhase ||
         initialExecutionContext.phase ||
         "work"
       : "work";

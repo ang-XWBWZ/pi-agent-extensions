@@ -292,3 +292,4 @@ test("activateCapability deduplicates concurrent onActivate calls via single-fli
   assert.equal(res2.success, true);
   assert.equal(activateCalls, 1, "onActivate should be called exactly once despite concurrent activations");
 });
+

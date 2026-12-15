@@ -46,9 +46,10 @@ export function resolvePath(base: string, p: string): string {
 }
 
 export function guessPathPattern(raw: string): string {
+  const sep = raw.includes("\\") && !raw.includes("/") ? "\\" : "/";
   const parts = raw.split(/[\\/]/);
-  if (parts.length <= 2) return raw + "\\*";
-  return parts.slice(0, -1).join("\\") + "\\*";
+  if (parts.length <= 2) return `${raw}${sep}*`;
+  return `${parts.slice(0, -1).join(sep)}${sep}*`;
 }
 
 export function guessCmdPattern(raw: string): string {

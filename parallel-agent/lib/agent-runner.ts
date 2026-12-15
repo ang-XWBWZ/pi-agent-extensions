@@ -1,19 +1,27 @@
 /**
- * agent-runner.ts — 单子 Agent 执行（事件驱动，注册实例）
+ * agent-runner.ts — 基于 Pi 官方 RPC 子进程 (`pi --mode rpc`) 的单子 Agent 执行器
+ *
+ * 每个子任务运行在独立的操作系统子进程中，彻底隔离上下文、模型状态与扩展运行时：
+ *   - 通过环境变量传递只读边界与身份（PI_SUBAGENT=1, PI_PHASE, PI_ALLOWED_TOOLS 等），
+ *     彻底消除主进程 globalThis 读写与 sessionChain 串行初始化胶水；
+ *   - 通过 RpcSubprocessClient 的 LF-only JSONL 通道流式采集输出、工具事件与统计；
+ *   - 子进程中的权限弹窗通过官方 extension_ui_request/response 原生桥接到主进程 UI；
+ *   - 监听 `agent_settled` 作为自动续接/重试完成后的权威终态边界；
+ *   - 超时/异常先保存状态并同步磁盘面板，再有序关闭子进程 stdin + 限时 SIGTERM/SIGKILL。
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import {
-  createAgentSession,
-  SessionManager,
-} from "@earendil-works/pi-coding-agent";
 import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
+import type { AgentMessage as SessionMessage } from "@earendil-works/pi-agent-core";
 import { type Model } from "@earendil-works/pi-ai";
 import {
   registerInstance,
   unregisterInstance,
   getInstance,
   getAgentTaskPanel,
+  getAgentDataDir,
+  syncAgentTaskPanelFromDisk,
+  drainSubagentIpcMessages,
   isTaskCancelled,
   saveAgentState,
   appendAgentTaskOutput,
@@ -29,29 +37,15 @@ import {
   loadContext,
   loadSkill,
   estimateTokens,
-  subAgentIdentity,
 } from "./helpers.js";
 import { loadSkillConfig } from "./tier-resolver.js";
-import {
-  bindSessionExecutionContext,
-  ensureSessionRuntime,
-} from "../../lib/execution-context.js";
 import {
   classifyTerminal,
   extractFinalAssistantText,
   readFinalAssistantSignal,
 } from "./result-classifier.js";
 import { runBoundedCleanup } from "./cleanup.js";
-
-// ---- Session 创建串行化（防止并发 globalThis 写入） ----
-let sessionChain: Promise<void> = Promise.resolve();
-
-class AgentLifecycleError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "AgentLifecycleError";
-  }
-}
+import { RpcSubprocessClient } from "./rpc-subprocess.js";
 
 const OUTPUT_SNAPSHOT_HEAD_CHARS = 48_000;
 const OUTPUT_SNAPSHOT_TAIL_CHARS = 15_800;
@@ -80,13 +74,37 @@ export function formatDuration(ms: number): string {
   return seconds === 0 ? `${minutes}分钟` : `${minutes}分${seconds}秒`;
 }
 
+function buildChildSubprocessEnv(
+  jobId: string,
+  task: SubTask,
+  tools?: string[],
+): Record<string, string | undefined> {
+  const inherit = task.parentExecutionContext?.approval?.inheritToChildren === true;
+  const parentAutonomy = inherit ? task.parentExecutionContext?.autonomy ?? "guarded" : "guarded";
+  const parentAutoAll = inherit && task.parentExecutionContext?.approval?.autoAll === true;
+
+  return {
+    PI_SUBAGENT: "1",
+    PI_SUBAGENT_JOB_ID: jobId,
+    PI_SUBAGENT_TASK_ID: task.id,
+    PI_AGENT_DATA_DIR: getAgentDataDir(),
+    PI_PARENT_SESSION_ID: task.parentExecutionContext?.sessionId,
+    PI_PHASE: task.phase || "work",
+    PI_ALLOWED_TOOLS: tools && tools.length > 0 ? tools.join(",") : undefined,
+    PI_AUTONOMY: parentAutonomy,
+    PI_PREAUTHORIZED: parentAutonomy === "auto" ? "1" : "0",
+    PI_AUTO_ALL: parentAutoAll ? "1" : "0",
+    PI_INHERIT_APPROVAL: inherit ? "1" : "0",
+  };
+}
+
 export function runSingleAgent(
   task: SubTask,
   order: number,
   jobId: string,
   cwd: string,
   subModel: Model<any>,
-  modelRegistry: ModelRegistry,
+  _modelRegistry: ModelRegistry,
   deadline: number,
   _pi: ExtensionAPI,
   thinkingLevel?: string,
@@ -104,6 +122,8 @@ export function runSingleAgent(
       let idleTimer: ReturnType<typeof setTimeout> | null = null;
       let autoContinueTimer: ReturnType<typeof setTimeout> | null = null;
       let instRef: AgentInstance | undefined;
+      let clientRef: RpcSubprocessClient | undefined;
+      let lastAgentEndMessages: SessionMessage[] | undefined;
       let output = "";
       let outputHead = "";
       let outputTail = "";
@@ -117,11 +137,9 @@ export function runSingleAgent(
       const OUTPUT_FLUSH_INTERVAL_MS = 250;
       let outputFlushBuffer = "";
       let outputFlushTimer: ReturnType<typeof setTimeout> | null = null;
-      // 先声明为空实现：finish 可能在初始化完成前触发，不能命中 TDZ。
       let flushOutputLog: (force?: boolean) => void = () => undefined;
       // C01/C02：活跃执行预算（不含暂停时间）与清理时间边界。
       const CLEANUP_TIMEOUT_MS = 5_000;
-      // C01：初始化超时与活跃执行预算分离；timeout 只表示活跃预算。
       const INIT_TIMEOUT_MS = Math.min(deadline, 120_000);
       let activeElapsedMs = 0;
       let activeStartedAt = 0;
@@ -152,24 +170,39 @@ export function runSingleAgent(
         }
       };
 
+      const syncCrossProcessArtifacts = () => {
+        try {
+          syncAgentTaskPanelFromDisk(jobId, task.id);
+        } catch {
+          // ignore
+        }
+        try {
+          drainSubagentIpcMessages(jobId);
+        } catch {
+          // ignore
+        }
+      };
+
       /**
-       * 统一终止边界：先保存可恢复状态，再解除事件订阅，最后 abort/dispose。
+       * 统一终止边界：先同步子进程面板与消息、保存可恢复状态，再解除事件订阅，最后有序销毁子进程。
        * 任何清理失败都降级为结构化结果，不允许形成未处理拒绝或退出宿主进程。
        */
       const finish = async (result: SubResult) => {
         if (settled) return;
         settled = true;
-        // G04：结算前强制 flush，避免丢失尚未落盘的输出。
         flushOutputLog(true);
+        syncCrossProcessArtifacts();
+
         const inst = instRef;
         const cleanupErrors: string[] = [];
 
         if (inst) {
           inst._settled = true;
           try {
-            inst._savedMessages = inst.session.state.messages;
+            inst._savedMessages =
+              lastAgentEndMessages ?? inst.session.state.messages;
           } catch {
-            // session 已部分销毁时沿用上一个快照
+            // session 已退出时沿用上一个快照
           }
         }
 
@@ -183,7 +216,6 @@ export function runSingleAgent(
           );
         }
 
-        // B05：终态面板投影走统一路径，与 publishTaskResult 完全一致。
         projectTerminalResultToPanel(jobId, result, {
           output: output.trim() || undefined,
           outputLength: totalOutputChars,
@@ -207,17 +239,17 @@ export function runSingleAgent(
           }
         }
 
-        if (inst) {
-          // C05/C06：清理有时间边界；超时或拒绝都降级为结构化错误，不挂起结算。
+        const disposable = inst?.session ?? clientRef;
+        if (disposable) {
           await runBoundedCleanup(
             "abort",
-            () => inst.session.abort(),
+            () => disposable.abort(),
             CLEANUP_TIMEOUT_MS,
             (message) => cleanupErrors.push(message),
           );
           await runBoundedCleanup(
             "dispose",
-            () => inst.session.dispose(),
+            () => disposable.dispose(),
             CLEANUP_TIMEOUT_MS,
             (message) => cleanupErrors.push(message),
           );
@@ -284,6 +316,7 @@ export function runSingleAgent(
               console.warn(`[agent-runner] 子任务 ${task.id} 更新任务面板警告失败:`, error);
             }
           }, halfDeadline);
+          (warningTimer as unknown as { unref?: () => void }).unref?.();
 
           if (instRef) {
             instRef._warningTimer = warningTimer;
@@ -305,15 +338,14 @@ export function runSingleAgent(
             output: output.trim() || undefined,
           });
         }, Math.max(1, windowMs));
+        (timerRef as unknown as { unref?: () => void }).unref?.();
       };
 
-      // C02：暂停冻结活跃预算与所有定时器；恢复按剩余预算重建。
       const pauseTimers = () => {
         if (activeStartedAt > 0) {
           activeElapsedMs += Date.now() - activeStartedAt;
           activeStartedAt = 0;
         }
-        // G04：暂停时也强制 flush，避免缓冲输出丢失。
         flushOutputLog(true);
         clearTimers();
       };
@@ -324,14 +356,11 @@ export function runSingleAgent(
         resetTimer(remaining);
       };
 
-      // 覆盖上下文加载与 session 创建，避免初始化卡死形成永不结算的任务。
       resetTimer(INIT_TIMEOUT_MS, "初始化超时");
 
       try {
-        // 上下文 + skill 注入
         let extra = "";
         if (task.context?.length) extra += await loadContext(task.context, cwd);
-        // F01：内联恢复文本与文件路径型 context 分离注入。
         if (task.contextText?.trim()) {
           extra += `\n${task.contextText.trim()}`;
         }
@@ -361,84 +390,34 @@ export function runSingleAgent(
         ].join("\n");
         const prompt = `${basePrompt}\n\n${taskPanelProtocol}`;
 
-        // ---- 串行化 globalThis 写入 ----
-        const createSession = async () => {
-          if (settled) {
-            throw new AgentLifecycleError(
-              `${task.id} 在 session 创建前已超时`,
-            );
-          }
-          (globalThis as Record<string, unknown>).__pi_default_phase =
-            task.phase || "work";
-          (globalThis as Record<string, unknown>).__pi_is_sub_agent = true;
-          (globalThis as Record<string, unknown>)
-            .__pi_parallel_agent_suppress_widget = true;
+        const client = new RpcSubprocessClient({
+          cwd,
+          provider: subModel.provider,
+          model: subModel.id,
+          thinkingLevel,
+          taskId: task.id,
+          ownerSessionId: task.parentExecutionContext?.sessionId,
+          env: buildChildSubprocessEnv(jobId, task, tools),
+        });
+        clientRef = client;
 
-          try {
-            const sm = SessionManager.inMemory();
-            // F01/A10：子会话总是先拥有自己的 guarded runtime，绝不借用父会话
-            // 或其他会话的全局状态；仅在显式可继承时才覆盖为父授权快照。
-            const childRuntime = ensureSessionRuntime(sm);
-            childRuntime.isSubAgent = true;
-            // D06：记录父会话身份，子会话发往 main 的消息只归其 owner 消费。
-            if (task.parentExecutionContext?.sessionId) {
-              childRuntime.parentSessionId = task.parentExecutionContext.sessionId;
-            }
-            // A08：记录子任务工具上限，能力激活/阶段切换时工具投影必须与其求交。
-            if (tools && tools.length > 0) {
-              childRuntime.allowedTools = new Set(tools);
-            }
-            if (task.parentExecutionContext?.approval?.inheritToChildren) {
-              bindSessionExecutionContext(sm, task.parentExecutionContext);
-            }
-            subAgentIdentity.set(sm, { jobId, taskId: task.id });
-            const opts: Record<string, unknown> = {
-              sessionManager: sm,
-              modelRegistry,
-              model: subModel,
-              cwd,
-            };
-            if (thinkingLevel) opts.thinkingLevel = thinkingLevel;
-            if (tools && tools.length > 0) opts.tools = tools;
-            const created = await createAgentSession(
-              opts as Parameters<typeof createAgentSession>[0],
-            );
-            return created.session;
-          } finally {
-            delete (globalThis as Record<string, unknown>).__pi_default_phase;
-            delete (globalThis as Record<string, unknown>).__pi_is_sub_agent;
-            delete (globalThis as Record<string, unknown>)
-              .__pi_parallel_agent_suppress_widget;
-          }
-        };
-        const sessionPromise = sessionChain.then(createSession, createSession);
-        // 无论本次创建成功还是失败，队列都恢复为 fulfilled，避免一次异常毒化后续任务。
-        sessionChain = sessionPromise.then(
-          () => undefined,
-          () => undefined,
-        );
-        const session = await sessionPromise;
-        if (settled) {
-          try { await session.abort(); } catch { /* 受控超时后的兜底清理 */ }
-          try { await Promise.resolve(session.dispose()); } catch { /* 同上 */ }
-          return;
-        }
+        await client.start();
 
-        // C04：注册实例前复查取消标记，防止 kill_job 后仍启动。
-        if (isTaskCancelled(jobId, task.id)) {
-          try { await session.abort(); } catch { /* 取消兜底清理 */ }
-          try { await Promise.resolve(session.dispose()); } catch { /* 同上 */ }
-          await finish({
-            id: task.id,
-            name,
-            order,
-            ok: false,
-            error: "cancelled before start",
-            errorCode: "cancelled",
-            outcome: "cancelled",
-            terminalReason: "在注册实例前发现任务已被取消",
-            hasCompletionEvidence: false,
-          });
+        if (settled || isTaskCancelled(jobId, task.id)) {
+          await client.dispose();
+          if (!settled) {
+            await finish({
+              id: task.id,
+              name,
+              order,
+              ok: false,
+              error: "cancelled before start",
+              errorCode: "cancelled",
+              outcome: "cancelled",
+              terminalReason: "在注册实例前发现任务已被取消",
+              hasCompletionEvidence: false,
+            });
+          }
           return;
         }
 
@@ -447,7 +426,7 @@ export function runSingleAgent(
           jobId,
           taskId: task.id,
           name,
-          session,
+          session: client,
           status: "running",
           detailedStatus: "running",
           currentTool: undefined,
@@ -459,8 +438,8 @@ export function runSingleAgent(
           promptLength: prompt.length,
           outputLength: 0,
           model: `${subModel.provider}/${subModel.id}`,
-          tier: tier ?? (task as Record<string, unknown>).tier as string | undefined,
-          thinkingLevel: thinkingLevel,
+          tier: tier ?? ((task as Record<string, unknown>).tier as string | undefined),
+          thinkingLevel,
           inputTokens: estimateTokens(prompt),
           outputTokens: 0,
           cacheTokens: 0,
@@ -472,8 +451,6 @@ export function runSingleAgent(
         };
         registerInstance(instRef);
 
-        // 446 处已一次性确定赋值，此后不再变动。捕获为 const 别名，让下方各嵌套
-        // 闭包保持非空收窄——let 的收窄不会透传进嵌套函数体。
         const liveInst: AgentInstance = instRef;
 
         const rebuildOutputSnapshot = () => {
@@ -493,7 +470,6 @@ export function runSingleAgent(
           });
         };
 
-        /** 把缓冲的原始输出写入日志；force 时忽略大小阈值。 */
         flushOutputLog = (force = false) => {
           if (!outputFlushBuffer) return;
           if (!force && outputFlushBuffer.length < OUTPUT_FLUSH_THRESHOLD) return;
@@ -555,7 +531,6 @@ export function runSingleAgent(
           appendOutput(value, false);
         };
 
-        // ---- 空闲检测 + 自动续推 ----
         const clearIdle = () => {
           if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
           if (autoContinueTimer) { clearTimeout(autoContinueTimer); autoContinueTimer = null; }
@@ -571,7 +546,7 @@ export function runSingleAgent(
               autoContinueTimer = setTimeout(() => {
                 if (!liveInst._settled) {
                   void Promise.resolve(
-                    session.steer("继续执行未完成的任务。"),
+                    client.steer("继续执行未完成的任务。"),
                   ).catch((error) => {
                     updateAgentTaskPanel(jobId, task.id, {
                       status: "blocked",
@@ -583,8 +558,10 @@ export function runSingleAgent(
                   });
                 }
               }, liveInst.autoContinueDelay * 1000);
+              (autoContinueTimer as unknown as { unref?: () => void }).unref?.();
             }
           }, 5000);
+          (idleTimer as unknown as { unref?: () => void }).unref?.();
           liveInst._idleTimer = idleTimer;
         };
 
@@ -607,7 +584,7 @@ export function runSingleAgent(
             output: output.trim() || undefined,
           });
         };
-        // session 已就绪后按既有语义重新开始任务执行超时计时。
+
         resetTimer();
 
         const checkpointOutput = (force = false) => {
@@ -621,174 +598,205 @@ export function runSingleAgent(
           });
         };
 
-        unsubRef = session.subscribe((event) => {
+        const settleFromSubprocessRun = async (messages?: SessionMessage[]) => {
+          if (settled) return;
+          clearIdle();
+          updateInstanceStatus(jobId, task.id, { detailedStatus: "done" });
+          syncCrossProcessArtifacts();
+          await client.refreshStatsAndMessages();
+          try {
+            const stats = client.getSessionStats();
+            const cu = client.getContextUsage();
+            updateInstanceStatus(jobId, task.id, {
+              inputTokens: stats.tokens.input || liveInst.inputTokens,
+              outputTokens: stats.tokens.output || liveInst.outputTokens,
+              cacheTokens: (stats.tokens.cacheRead || 0) + (stats.tokens.cacheWrite || 0),
+              cost: stats.cost,
+              contextPercent: cu?.percent ?? null,
+              contextWindow: cu?.contextWindow ?? 0,
+            });
+          } catch { /* */ }
+
+          const resolvedMessages = messages ?? lastAgentEndMessages ?? client.state.messages;
+          liveInst._savedMessages = resolvedMessages;
+
+          if (abortedExternally) {
+            abortedExternally = false;
+            return;
+          }
+
+          if (!output.trim()) {
+            replaceOutput(extractFinalAssistantText(resolvedMessages));
+            liveInst.outputLength = totalOutputChars;
+          }
+          checkpointOutput(true);
+          const panelBeforeCompletion = getAgentTaskPanel(jobId, task.id);
+          const finalSignal = readFinalAssistantSignal(resolvedMessages);
+          const decision = classifyTerminal({
+            control: "none",
+            finalAssistant: finalSignal,
+            panelStatus: panelBeforeCompletion?.status,
+            stageReports: panelBeforeCompletion?.stageReports,
+            panelSummary: panelBeforeCompletion?.summary,
+            output: output.trim() || undefined,
+          });
+          const finalConclusion =
+            normalizeFinalConclusion(decision.lastUsefulConclusion) ??
+            fallbackFinalConclusion(output);
+          const saved = saveAgentState(jobId, task.id, {
+            reason: decision.ok ? "completed" : "runtime_error",
+            output: output.trim() || undefined,
+            instance: liveInst,
+          });
+          await finish({
+            id: task.id,
+            name,
+            order,
+            ok: decision.ok,
+            summary: decision.ok ? finalConclusion : undefined,
+            lastUsefulConclusion: decision.lastUsefulConclusion,
+            outcome: decision.outcome,
+            terminalReason: decision.terminalReason,
+            hasCompletionEvidence: decision.hasCompletionEvidence,
+            error: decision.ok ? undefined : decision.error,
+            errorCode: decision.errorCode,
+            output: output.trim() || (decision.ok ? "(无输出)" : undefined),
+            outputLength: totalOutputChars,
+            saveId: saved?.saveId,
+            checkpointError: saved ? undefined : "子 Agent 状态自动落盘失败",
+            tokens: {
+              input: liveInst.inputTokens,
+              output: liveInst.outputTokens,
+              cache: liveInst.cacheTokens,
+              cost: liveInst.cost,
+              contextPercent: liveInst.contextPercent,
+              contextWindow: liveInst.contextWindow,
+            },
+          });
+        };
+
+        unsubRef = client.subscribe((event) => {
           void (async () => {
             if (settled) return;
-          // ---- 泄露自检 ----
-          if (event.type === "turn_start" || event.type === "tool_execution_start") {
-            if (!getInstance(jobId, task.id)) {
-              throw new AgentLifecycleError(
-                `${task.id} 的 bus 注册已丢失，已转入受控异常清理`,
-              );
+            const type = event.type as string | undefined;
+
+            if (type === "turn_start" || type === "tool_execution_start") {
+              if (!getInstance(jobId, task.id)) {
+                throw new Error(`${task.id} 的 bus 注册已丢失，已转入受控异常清理`);
+              }
             }
-          }
-          // ---- text delta → thinking ----
-          if (event.type === "message_update") {
-            if (event.assistantMessageEvent.type === "text_delta") {
-              appendOutput(event.assistantMessageEvent.delta);
-              liveInst.outputTokens += estimateTokens(event.assistantMessageEvent.delta);
-              liveInst.outputLength = totalOutputChars;
+
+            if (type === "message_update") {
+              const ame = event.assistantMessageEvent as
+                | { type?: string; delta?: string }
+                | undefined;
+              if (ame?.type === "text_delta" && typeof ame.delta === "string") {
+                appendOutput(ame.delta);
+                liveInst.outputTokens += estimateTokens(ame.delta);
+                liveInst.outputLength = totalOutputChars;
+                updateInstanceStatus(jobId, task.id, {
+                  detailedStatus: "thinking",
+                  outputLength: liveInst.outputLength,
+                  outputTokens: liveInst.outputTokens,
+                });
+                checkpointOutput();
+              }
+            }
+
+            if (type === "tool_execution_start") {
+              const toolName = String(event.toolName ?? "");
+              clearIdle();
+              checkpointOutput(true);
+              updateInstanceStatus(jobId, task.id, {
+                detailedStatus: "tool_calling",
+                currentTool: toolName,
+                logTool: { toolName, status: "started" },
+              });
+            }
+
+            if (type === "tool_execution_end") {
+              const toolName = String(event.toolName ?? "");
+              if (toolName === "update_agent_task" || toolName === "call_capability") {
+                syncAgentTaskPanelFromDisk(jobId, task.id);
+              }
+              if (toolName === "send_agent_message" || toolName === "call_capability") {
+                drainSubagentIpcMessages(jobId);
+              }
+              checkpointOutput(true);
               updateInstanceStatus(jobId, task.id, {
                 detailedStatus: "thinking",
-                outputLength: liveInst.outputLength,
-                outputTokens: liveInst.outputTokens,
+                currentTool: "",
+                logTool: {
+                  toolName,
+                  status: event.isError ? "error" : "done",
+                  error: event.isError ? String(event.result).slice(0, 200) : undefined,
+                },
               });
-              checkpointOutput();
             }
-          }
-          // ---- tool start → tool_calling ----
-          if (event.type === "tool_execution_start") {
-            clearIdle();
-            checkpointOutput(true);
-            updateInstanceStatus(jobId, task.id, {
-              detailedStatus: "tool_calling",
-              currentTool: event.toolName,
-              logTool: { toolName: event.toolName, status: "started" },
-            });
-          }
-          // ---- tool end → thinking ----
-          if (event.type === "tool_execution_end") {
-            checkpointOutput(true);
-            updateInstanceStatus(jobId, task.id, {
-              detailedStatus: "thinking",
-              currentTool: "",
-              logTool: {
-                toolName: event.toolName,
-                status: event.isError ? "error" : "done",
-                error: event.isError ? String(event.result).slice(0, 200) : undefined,
-              },
-            });
-          }
-          // ---- turn start → running ----
-          if (event.type === "turn_start") {
-            clearIdle();
-            updateInstanceStatus(jobId, task.id, { detailedStatus: "running" });
-          }
-          // ---- turn end → idle detection ----
-          if (event.type === "turn_end") {
-            updateInstanceStatus(jobId, task.id, { detailedStatus: "thinking" });
-            checkpointOutput(true);
-            startIdleDetection();
-          }
-          // ---- message end → token 统计 ----
-          if (event.type === "message_end") {
-            try {
-              const stats = session.getSessionStats();
-              const cu = session.getContextUsage();
-              updateInstanceStatus(jobId, task.id, {
-                inputTokens: stats.tokens.input || liveInst.inputTokens,
-                outputTokens: stats.tokens.output || liveInst.outputTokens,
-                cacheTokens: (stats.tokens.cacheRead || 0) + (stats.tokens.cacheWrite || 0),
-                cost: stats.cost,
-                contextPercent: cu?.percent ?? null,
-                contextWindow: cu?.contextWindow ?? 0,
-              });
-            } catch { /* */ }
-          }
-          // ---- agent end → 集中式终态判定 ----
-          if (event.type === "agent_end") {
-            // willRetry=true 表示 SDK 还会自动重试，不是终态；等待下一轮。
-            if ((event as { willRetry?: boolean }).willRetry) {
+
+            if (type === "turn_start") {
+              clearIdle();
               updateInstanceStatus(jobId, task.id, { detailedStatus: "running" });
-              return;
             }
-            clearIdle();
-            updateInstanceStatus(jobId, task.id, { detailedStatus: "done" });
-            try {
-              liveInst._savedMessages = session.state.messages;
-            } catch {
-              // finish/saveAgentState 会使用现有快照
+
+            if (type === "turn_end") {
+              updateInstanceStatus(jobId, task.id, { detailedStatus: "thinking" });
+              checkpointOutput(true);
+              startIdleDetection();
             }
-            try {
-              const stats = session.getSessionStats();
-              const cu = session.getContextUsage();
-              updateInstanceStatus(jobId, task.id, {
-                inputTokens: stats.tokens.input || liveInst.inputTokens,
-                outputTokens: stats.tokens.output || liveInst.outputTokens,
-                cacheTokens: (stats.tokens.cacheRead || 0) + (stats.tokens.cacheWrite || 0),
-                cost: stats.cost,
-                contextPercent: cu?.percent ?? null,
-                contextWindow: cu?.contextWindow ?? 0,
-              });
-            } catch { /* */ }
-            if (abortedExternally) {
-              abortedExternally = false;
-              return;
+
+            if (type === "message_end") {
+              try {
+                const stats = client.getSessionStats();
+                const cu = client.getContextUsage();
+                updateInstanceStatus(jobId, task.id, {
+                  inputTokens: stats.tokens.input || liveInst.inputTokens,
+                  outputTokens: stats.tokens.output || liveInst.outputTokens,
+                  cacheTokens: (stats.tokens.cacheRead || 0) + (stats.tokens.cacheWrite || 0),
+                  cost: stats.cost,
+                  contextPercent: cu?.percent ?? null,
+                  contextWindow: cu?.contextWindow ?? 0,
+                });
+              } catch { /* */ }
             }
-            // B04：只取最后一条最终回答，不拼接历史中间摘要。
-            if (!output.trim()) {
-              replaceOutput(
-                extractFinalAssistantText(event.messages) ||
-                  extractFinalAssistantText(liveInst._savedMessages),
-              );
-              liveInst.outputLength = totalOutputChars;
+
+            if (type === "agent_end") {
+              if (Array.isArray(event.messages)) {
+                lastAgentEndMessages = event.messages as SessionMessage[];
+              }
+              if (event.willRetry) {
+                updateInstanceStatus(jobId, task.id, { detailedStatus: "running" });
+                return;
+              }
+              updateInstanceStatus(jobId, task.id, { detailedStatus: "done" });
             }
-            checkpointOutput(true);
-            const panelBeforeCompletion = getAgentTaskPanel(jobId, task.id);
-            // SDK 终止原因优先取本轮消息，缺失时回退到会话快照。
-            const finalSignal = readFinalAssistantSignal(event.messages);
-            if (finalSignal.stopReason === undefined) {
-              const snapshotSignal = readFinalAssistantSignal(
-                liveInst._savedMessages,
-              );
-              finalSignal.stopReason = snapshotSignal.stopReason;
-              finalSignal.errorMessage = snapshotSignal.errorMessage;
+
+            // 官方 RPC 规范：agent_settled 才是自动续接与重试全部完成后的最终空闲边界
+            if (type === "agent_settled") {
+              await settleFromSubprocessRun(lastAgentEndMessages);
             }
-            // B01/B02/B03：会话结束不等于任务成功。空结果、模型错误、主动
-            // failed/blocked 都不能被判为 ok=true。
-            const decision = classifyTerminal({
-              control: "none",
-              finalAssistant: finalSignal,
-              panelStatus: panelBeforeCompletion?.status,
-              stageReports: panelBeforeCompletion?.stageReports,
-              panelSummary: panelBeforeCompletion?.summary,
-              output: output.trim() || undefined,
-            });
-            // 面板终态投影统一由 finish -> projectTerminalResultToPanel 完成。
-            const finalConclusion =
-              normalizeFinalConclusion(decision.lastUsefulConclusion) ??
-              fallbackFinalConclusion(output);
-            const saved = saveAgentState(jobId, task.id, {
-              reason: decision.ok ? "completed" : "runtime_error",
-              output: output.trim() || undefined,
-              instance: liveInst,
-            });
-            await finish({
-              id: task.id,
-              name,
-              order,
-              ok: decision.ok,
-              summary: decision.ok ? finalConclusion : undefined,
-              lastUsefulConclusion: decision.lastUsefulConclusion,
-              outcome: decision.outcome,
-              terminalReason: decision.terminalReason,
-              hasCompletionEvidence: decision.hasCompletionEvidence,
-              error: decision.ok ? undefined : decision.error,
-              errorCode: decision.errorCode,
-              output: output.trim() || (decision.ok ? "(无输出)" : undefined),
-              outputLength: totalOutputChars,
-              saveId: saved?.saveId,
-              checkpointError: saved ? undefined : "子 Agent 状态自动落盘失败",
-              tokens: {
-                input: liveInst.inputTokens,
-                output: liveInst.outputTokens,
-                cache: liveInst.cacheTokens,
-                cost: liveInst.cost,
-                contextPercent: liveInst.contextPercent,
-                contextWindow: liveInst.contextWindow,
-              },
-            });
-          }
+
+            if (type === "subprocess_exit" || type === "subprocess_error") {
+              if (!settled && !abortedExternally) {
+                const stderr = client.getStderr().trim();
+                const detail =
+                  type === "subprocess_error"
+                    ? String(event.error ?? "子进程启动/运行异常")
+                    : `子进程意外退出 (code=${String(event.code)}, signal=${String(event.signal)})${stderr ? `: ${stderr.slice(-300)}` : ""}`;
+                await finish({
+                  id: task.id,
+                  name,
+                  order,
+                  ok: false,
+                  error: detail,
+                  errorCode: "runtime",
+                  outcome: "failed",
+                  terminalReason: detail,
+                  lastUsefulConclusion: output.trim() || undefined,
+                  output: output.trim() || undefined,
+                });
+              }
+            }
           })().catch((error: unknown) => {
             const message = error instanceof Error ? error.message : String(error);
             void finish({
@@ -806,8 +814,10 @@ export function runSingleAgent(
           });
         });
 
-        // 启动子 Agent
-        await session.prompt(prompt);
+        const disposition = await client.prompt(prompt);
+        if (disposition === "handled" && !settled) {
+          await settleFromSubprocessRun(lastAgentEndMessages);
+        }
       } catch (err: unknown) {
         const message = err instanceof Error ? err.message : String(err);
         await finish({

@@ -1,5 +1,5 @@
 import { getSessionRuntime } from "../lib/session-runtime.js";
-import { projectStableContext } from "../lib/stable-context.js";
+import { registerContextAppender } from "../lib/stable-context.js";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { registerBusInput, registerBusUI, type BusUI } from "../lib/confirm-bus.js";
 import { getWorkGoal } from "../lib/work-goal-store.js";
@@ -188,7 +188,7 @@ export function setupCore(
     syncActiveToolsForPhase(s.phase, pi);
   }));
 
-  pi.on("before_agent_start", (event, ctx) => withSessionScope(ctx.sessionManager, () => {
+  pi.on("before_agent_start", (_event, ctx) => withSessionScope(ctx.sessionManager, () => {
     resetForNewTurn();
     resetAutoStateForTurn();
     updateAutoStatusBar(ctx);
@@ -198,28 +198,30 @@ export function setupCore(
 
   }));
 
-  // Keep already-sent directives at their original history boundaries. A phase
-  // or authorization change appends a new directive; unchanged state adds none.
-  pi.on("context", (event, ctx) => {
-    const sessionManager = (ctx as unknown as { sessionManager?: object } | undefined)
-      ?.sessionManager;
-    const directive = withSessionScope(sessionManager, () => {
+  // Render each runtime profile once. State changes append native messages;
+  // the SDK keeps earlier directives in the transcript without replaying them.
+  const directives = new Map<string, string>();
+  registerContextAppender(pi, "runtime", (ctx) => {
+    const content = withSessionScope(ctx.sessionManager, () => {
       const profile = profileFromPhase({
         phase: s.phase,
         isSubAgent: s.isSubAgent,
         executionContext: getExecutionContext(),
       });
-      return [
+      const key = JSON.stringify(profile);
+      const previous = directives.get(key);
+      if (previous !== undefined) return previous;
+      const directive = [
         "<pi_runtime_directive>",
         formatProfileForPrompt(profile),
         "",
         workflowPromptForPhase(s.phase),
         "</pi_runtime_directive>",
       ].join("\n");
+      directives.set(key, directive);
+      return directive;
     });
-
-    const messages = projectStableContext(pi, ctx, event.messages, "runtime", directive);
-    return messages === event.messages ? undefined : { messages };
+    return { content };
   });
 
   pi.registerCommand("chat", {

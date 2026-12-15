@@ -1,7 +1,7 @@
 /** Manual live acceptance probe. Uses the configured provider without changing
  * settings or exposing credentials. Sends only synthetic data, up to four short
  * responses, and compares the complete preceding HTTP message prefix on every
- * request, including extension context projections and growing tool history.
+ * request, including native extension messages and growing tool history.
  * Run: ./node_modules/.bin/tsx scripts/verify-capability-cache.ts
  */
 import assert from "node:assert/strict";
@@ -10,7 +10,7 @@ import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir, homedir } from "node:os";
 import { join } from "node:path";
 import {
-  ModelRuntime, ModelRegistry, SessionManager,
+  ModelRuntime, ModelRegistry, SessionManager, convertToLlm,
   createReadToolDefinition, createEditToolDefinition, createWriteToolDefinition, createBashToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
@@ -22,7 +22,6 @@ import { setupPlanFeature } from "../work-mode/plan-feature.js";
 import { setupRequirementsFeature } from "../work-mode/requirements-feature.js";
 import cmdExtension from "../cmd-tool.js";
 import powershellExtension from "../powershell-tool.js";
-import { convertToLlm } from "../node_modules/@earendil-works/pi-coding-agent/dist/core/messages.js";
 
 async function main() {
   const agentDir = process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent");
@@ -94,16 +93,20 @@ async function main() {
   // A substantial fixed synthetic prefix exceeds common cache minimums.
   const systemPrompt = "This is a synthetic cache acceptance test. Reply OK without calling tools.\n" +
     Array.from({ length: 180 }, (_, i) => `Reference ${i}: preserve stable tool definitions and the existing message prefix; capability guides appear only at the end.`).join("\n");
-  const initial: any[] = [{ role: "user", content: "Reply OK. Do not use tools.", timestamp: 0 }];
-  const samples: any[] = [];
-  async function request(label: string, messages: any[]) {
-    const before = requests.length;
-    let projected = [...messages];
-    for (const handler of handlers.get("context") ?? []) {
-      const result = await handler({ messages: projected }, ctx);
-      if (result?.messages) projected = result.messages;
+  async function appendPrompt(prompt: string) {
+    const messages: any[] = [];
+    for (const handler of handlers.get("before_agent_start") ?? []) {
+      const result = await handler({ prompt, systemPrompt, systemPromptOptions: { sections: {} } }, ctx);
+      if (result?.message) messages.push(result.message);
     }
-    const response = await registry.streamSimple(model!, { systemPrompt, tools: tools(), messages: convertToLlm(projected) }, {
+    ctx.sessionManager.appendMessage({ role: "user", content: prompt, timestamp: Date.now() });
+    for (const message of messages) ctx.sessionManager.appendCustomMessageEntry(message.customType, message.content, message.display, message.details);
+  }
+  const samples: any[] = [];
+  async function request(label: string) {
+    const before = requests.length;
+    const messages = ctx.sessionManager.buildSessionProjection().messages;
+    const response = await registry.streamSimple(model!, { systemPrompt, tools: tools(), messages: convertToLlm(messages) }, {
       sessionId: "pi-fixed-capability-cache-acceptance", cacheRetention: "long", maxTokens: 256,
       reasoning: "low", timeoutMs: 45_000, maxRetries: 0,
     }).result();
@@ -127,18 +130,22 @@ async function main() {
     return response;
   }
   try {
-    const first = await request("initial", initial);
-    await request("warm", initial);
+    await appendPrompt("Reply OK. Do not use tools.");
+    const first = await request("initial");
+    await request("warm");
     const loaded = await native.get("load_capability").execute("probe-load", { capability: "cache_acceptance_probe" }, undefined, undefined, ctx);
     assert.equal(loaded.details.success, true);
     const call: any = { ...first, content: [{ type: "toolCall", id: "probe-load", name: "load_capability", arguments: { capability: "cache_acceptance_probe" } }], stopReason: "toolUse" };
     const syntheticHistory = Array.from({ length: 160 }, (_, i) => `Synthetic tool record ${i}: existing messages must keep the same content and position in later requests.`).join("\n");
-    const expanded: any[] = [...initial, call, { role: "toolResult", toolCallId: "probe-load", toolName: "load_capability", content: [...loaded.content, { type: "text", text: syntheticHistory }], isError: false, timestamp: 1 }, { role: "user", content: "Reply OK without tools.", timestamp: 2 }];
-    const third = await request("after_load", expanded);
+    ctx.sessionManager.appendMessage(call);
+    ctx.sessionManager.appendMessage({ role: "toolResult", toolCallId: "probe-load", toolName: "load_capability", content: [...loaded.content, { type: "text", text: syntheticHistory }], isError: false, timestamp: 1 });
+    await appendPrompt("Reply OK without tools.");
+    const third = await request("after_load");
     const repeated = await native.get("load_capability").execute("probe-repeat", { capability: "cache_acceptance_probe" }, undefined, undefined, ctx);
     await commands.get("plan").handler("", ctx);
-    const finalMessages = [...expanded, third, { role: "user", content: repeated.content[0].text + "\nReply OK without tools.", timestamp: 3 }];
-    await request("repeat_load_and_plan", finalMessages);
+    ctx.sessionManager.appendMessage(third);
+    await appendPrompt(repeated.content[0].text + "\nReply OK without tools.");
+    await request("repeat_load_and_plan");
     assert.equal(nativeWrites, 1);
     assert.equal(new Set(samples.map((s) => s.prefixSha256)).size, 1, "actual HTTP request prefix changed");
     const initialInput = samples[0].input + samples[0].cacheRead + samples[0].cacheWrite;

@@ -1,10 +1,10 @@
 import { capabilityToolRegistry } from "./lib/capability-dispatch.js";
-import { projectStableContext } from "./lib/stable-context.js";
+import { registerContextAppender } from "./lib/stable-context.js";
 /**
  * long-attention-ps.ts — 长程注意力 PS 注入器 (v1)
  *
- * 独立扩展模块：维护 typed PS 记忆，在 context 阶段按优先级、冷却、过期规则
- * 给主 agent 注入短提醒。它不直接解决任务，也不阻断工具调用；高风险 PS 可交给
+ * 独立扩展模块：维护 typed PS 记忆，在会话边界按优先级、冷却、过期规则
+ * 给主 agent 追加持久短提醒。它不直接解决任务，也不阻断工具调用；高风险 PS 可交给
  * shadow/rule-engine 进一步处理。
  */
 
@@ -308,10 +308,14 @@ function isCoolingDown(st: PsState, it: PsItem): boolean {
   return st.sessionRounds - it.lastInjectedAt < st.config.cooldownRounds;
 }
 
-function recentContextText(messages: Array<{ role?: string; content?: unknown }>): string {
+function recentContextText(messages: ReadonlyArray<{ role?: string; content?: unknown }>): string {
   return messages
     .slice(-8)
-    .map((m) => typeof m.content === "string" && !m.content.startsWith(MARKER) ? m.content : "")
+    .map((m) => {
+      const text = typeof m.content === "string" ? m.content : Array.isArray(m.content)
+        ? m.content.map((part) => part?.type === "text" ? part.text : "").join("\n") : "";
+      return text.startsWith(MARKER) ? "" : text;
+    })
     .join("\n")
     .toLowerCase();
 }
@@ -621,21 +625,22 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
-  pi.on("context", (event, ctx) => {
-    const contextText = recentContextText(event.messages as Array<{ role?: string; content?: unknown }>);
+  registerContextAppender(pi, "ps", (_ctx, messages, prompt) => {
+    const contextText = recentContextText([...messages, ...(prompt ? [{ role: "user", content: prompt }] : [])]);
     const selected = selectPs(st, contextText);
 
-    const messages = projectStableContext(pi, ctx, event.messages, "ps",
-      selected.length > 0 ? formatPs(st, selected) : undefined, {
-        inactiveContent: `${MARKER}\nNo PS reminder is active for this request. Earlier PS injections are historical.`,
-        repeat: selected.length > 0,
-        onAppend: () => { for (const it of selected) coolDownAfterInject(st, it); },
-      });
-    if (messages === event.messages) return;
-    return { messages };
+    return {
+      content: selected.length > 0 ? formatPs(st, selected) : undefined,
+      inactiveContent: `${MARKER}\nNo PS reminder is active for this request. Earlier PS injections are historical.`,
+      repeat: selected.length > 0,
+      onAppend: () => { for (const it of selected) coolDownAfterInject(st, it); },
+    };
   });
 
-  pi.on("message_end", (_event, ctx) => {
+  pi.on("message_end", (event, ctx) => {
+    // A native reminder is now a real message. Count assistant turns only so
+    // appending a reminder cannot advance its own cooldown or expire it.
+    if (event.message.role !== "assistant") return;
     if (!st.calibrated) st.calibrated = true;
     st.sessionRounds++;
     clearExpiredTurnItems(st);

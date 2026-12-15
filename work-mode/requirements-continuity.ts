@@ -10,7 +10,7 @@
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { redactAuditText } from "../lib/audit-sanitize.js";
-import { projectStableContext } from "../lib/stable-context.js";
+import { registerContextAppender } from "../lib/stable-context.js";
 
 export const REQUIREMENTS_CONTINUITY_MARKER = "[requirements-continuity]";
 export const REQUIREMENTS_CHECKPOINT_ENTRY = "requirements-continuity-checkpoint";
@@ -411,11 +411,10 @@ function currentCheckpoint(entries: readonly unknown[], previous?: RequirementsC
 
 /** Install the continuity layer without overriding Pi's compaction decision or summary. */
 export function setupRequirementsContinuity(pi: ExtensionAPI): void {
-  let latest: RequirementsCheckpoint | undefined;
   let pending: RequirementsCheckpoint | undefined;
 
-  pi.on("session_start", (_event, ctx) => {
-    latest = normalizeCheckpoint(latestCustomData(ctx.sessionManager.getBranch(), REQUIREMENTS_CHECKPOINT_ENTRY));
+  pi.on("session_start", () => {
+    pending = undefined;
   });
 
   pi.on("session_before_compact", (event) => {
@@ -425,18 +424,20 @@ export function setupRequirementsContinuity(pi: ExtensionAPI): void {
 
   pi.on("session_compact", (_event, ctx) => {
     if (!pending) return;
-    latest = pending;
     pi.appendEntry(REQUIREMENTS_CHECKPOINT_ENTRY, pending);
     ctx.ui.setStatus("requirements-continuity", "📋");
     pending = undefined;
   });
 
-  pi.on("context", (event, ctx) => {
-    const checkpoint = currentCheckpoint(ctx.sessionManager.getBranch(), latest);
-    const messages = projectStableContext(pi, ctx, event.messages, "requirements",
-      checkpoint ? buildContinuityAnchor(checkpoint) : undefined, {
-        inactiveContent: `${REQUIREMENTS_CONTINUITY_MARKER}\nNo active requirement contract or plan. Earlier continuity anchors are historical.`,
-      });
-    return messages === event.messages ? undefined : { messages };
+  registerContextAppender(pi, "requirements", (ctx, _messages, _prompt, afterCompaction) => {
+    const branch = ctx.sessionManager.getBranch();
+    // Another extension may emit the shared snapshot before this extension's
+    // session_compact handler persists the just-built checkpoint.
+    const checkpoint = currentCheckpoint(branch, (afterCompaction ? pending : undefined) ??
+      normalizeCheckpoint(latestCustomData(branch, REQUIREMENTS_CHECKPOINT_ENTRY)));
+    return {
+      content: checkpoint ? buildContinuityAnchor(checkpoint) : undefined,
+      inactiveContent: `${REQUIREMENTS_CONTINUITY_MARKER}\nNo active requirement contract or plan. Earlier continuity anchors are historical.`,
+    };
   });
 }

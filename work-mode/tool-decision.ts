@@ -61,6 +61,10 @@ const READ_TOOLS = new Set([
   "grep",
   "find",
   "ls",
+  "tool_search",
+  "list_mcp_resources",
+  "list_mcp_resource_templates",
+  "read_mcp_resource",
   "context",
   "work_goal_status",
   "work_goal_log",
@@ -486,6 +490,13 @@ export function classifyCustomToolEffect(
     if (action === "save") return "persistent";
     return "progress";
   }
+  if (toolName === "codemode") {
+    const code = typeof input.code === "string" ? input.code : "";
+    if (/\bmodels\s*\.\s*generateImages\s*\(/.test(code)) {
+      return "persistent";
+    }
+    return "progress";
+  }
   if (toolName === "browser_read") {
     return input.mode === "active" ? "private_read" : "read";
   }
@@ -537,6 +548,14 @@ function describeCustomTarget(
     ) {
       details.push(`${key}=${String(value).trim()}`);
     }
+  }
+
+  if (toolName === "codemode" && typeof input.code === "string") {
+    const code = input.code.trim();
+    const firstLine = code.split(/\r?\n/).find((l) => l.trim())?.trim() ?? "";
+    const preview = firstLine.length > 80 ? `${firstLine.slice(0, 77)}...` : firstLine;
+    details.push(`code=(${code.length} chars)`);
+    if (preview) details.push(preview);
   }
 
   if (mcpInfo) {
